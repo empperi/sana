@@ -1,10 +1,22 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 use chrono::{Utc, Duration};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
 use crate::state::AppState;
 use crate::db::sessions as db_sessions;
 
 pub const SESSION_LIFETIME: Duration = Duration::days(30);
+
+fn session_lock(state: &AppState, session_id: Uuid) -> Arc<Mutex<()>> {
+    state
+        .session_locks
+        .entry(session_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .value()
+        .clone()
+}
 
 pub async fn start_session(pool: &PgPool, user_id: Uuid) -> Result<Uuid, sqlx::Error> {
     let expires_at = Utc::now() + SESSION_LIFETIME;
@@ -14,44 +26,56 @@ pub async fn start_session(pool: &PgPool, user_id: Uuid) -> Result<Uuid, sqlx::E
     Ok(session.id)
 }
 
-pub async fn validate(state: &AppState, session_id: Uuid) -> Option<Uuid> {
-    // 1. Check cache
+/// Logout is serialized with validation so validation cannot reinsert a logged-out session.
+/// Cache entries are replica-local; another replica's logout can take up to 60 seconds to propagate.
+pub async fn validate(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let lock = session_lock(state, session_id);
+    let _guard = lock.lock().await;
+    let now = Utc::now();
+
     if let Some(entry) = state.session_cache.get(&session_id) {
-        let (user_id, cached_at) = *entry;
-        if Utc::now() - cached_at < Duration::seconds(60) {
-            return Some(user_id);
+        let cached = *entry;
+        if cached.expires_at <= now {
+            drop(entry);
+            state.session_cache.remove(&session_id);
+            return Ok(None);
         }
-        // Evict stale entry (> 60s) before DB lookup
+        if now - cached.cached_at < Duration::seconds(60) {
+            return Ok(Some(cached.user_id));
+        }
+        // Keep a stale entry until the DB result; a DB error must not evict it.
         drop(entry);
-        state.session_cache.remove(&session_id);
     }
 
-    // 2. Check DB
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return None,
-    };
-
+    let mut tx = state.db_pool.begin().await?;
     match db_sessions::get_valid_session(&mut tx, session_id).await {
         Ok(Some(session)) => {
-            let _ = tx.commit().await;
-            state.session_cache.insert(session_id, (session.user_id, Utc::now()));
-            Some(session.user_id)
+            tx.commit().await?;
+            state.session_cache.insert(
+                session_id,
+                crate::state::SessionCacheEntry {
+                    user_id: session.user_id,
+                    cached_at: Utc::now(),
+                    expires_at: session.expires_at,
+                },
+            );
+            Ok(Some(session.user_id))
         }
         Ok(None) => {
-            // Commit transaction so lazy delete of expired session is persisted
-            let _ = tx.commit().await;
+            tx.commit().await?;
             state.session_cache.remove(&session_id);
-            None
+            Ok(None)
         }
-        Err(_) => {
-            state.session_cache.remove(&session_id);
-            None
-        }
+        Err(error) => Err(error),
     }
 }
 
 pub async fn end_session(state: &AppState, session_id: Uuid) -> Result<(), sqlx::Error> {
+    let lock = session_lock(state, session_id);
+    let _guard = lock.lock().await;
     state.session_cache.remove(&session_id);
     let mut tx = state.db_pool.begin().await?;
     db_sessions::delete_session(&mut tx, session_id).await?;

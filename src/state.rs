@@ -1,5 +1,5 @@
 use dashmap::DashMap;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex};
 use async_nats::Client;
 use sqlx::PgPool;
 use axum_extra::extract::cookie::Key;
@@ -10,6 +10,13 @@ use chrono::{DateTime, Utc};
 
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
+pub struct SessionCacheEntry {
+    pub user_id: Uuid,
+    pub cached_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub channels: Arc<DashMap<String, broadcast::Sender<String>>>,
@@ -18,7 +25,9 @@ pub struct AppState {
     pub jetstream: async_nats::jetstream::Context,
     pub message_store: Arc<MessageStore>,
     pub db_pool: PgPool,
-    pub session_cache: Arc<DashMap<Uuid, (Uuid, DateTime<Utc>)>>,
+    /// Replica-local cache; logout on another replica can take up to 60 seconds to propagate.
+    pub session_cache: Arc<DashMap<Uuid, SessionCacheEntry>>,
+    pub session_locks: Arc<DashMap<Uuid, Arc<Mutex<()>>>>,
 }
 
 impl AppState {
@@ -31,6 +40,7 @@ impl AppState {
             message_store: Arc::new(MessageStore::new()),
             db_pool,
             session_cache: Arc::new(DashMap::new()),
+            session_locks: Arc::new(DashMap::new()),
         }
     }
 

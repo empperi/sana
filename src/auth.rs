@@ -36,8 +36,10 @@ where
         if let Some(cookie) = jar.get("session_id") {
             if let Ok(session_id) = Uuid::parse_str(cookie.value()) {
                 let app_state = AppState::from_ref(state);
-                if let Some(user_id) = sessions::validate(&app_state, session_id).await {
-                    return Ok(UserSession { user_id });
+                match sessions::validate(&app_state, session_id).await {
+                    Ok(Some(user_id)) => return Ok(UserSession { user_id }),
+                    Ok(None) => {}
+                    Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
                 }
             }
         }
@@ -208,14 +210,21 @@ async fn me(
 ) -> Result<Json<AuthResponse>, (StatusCode, Json<ErrorResponse>)> {
     if let Some(cookie) = jar.get("session_id") {
         if let Ok(session_id) = Uuid::parse_str(cookie.value()) {
-            if let Some(user_id) = sessions::validate(&state, session_id).await {
-                let mut tx = state.db_pool.begin().await.map_err(internal_error)?;
-                if let Ok(Some(user)) = users::get_user_by_id(&mut tx, user_id).await {
-                    return Ok(Json(AuthResponse {
-                        user_id: user.id,
-                        username: user.username,
-                    }));
+            match sessions::validate(&state, session_id).await {
+                Ok(Some(user_id)) => {
+                    let mut tx = state.db_pool.begin().await.map_err(internal_error)?;
+                    if let Some(user) = users::get_user_by_id(&mut tx, user_id)
+                        .await
+                        .map_err(internal_error)?
+                    {
+                        return Ok(Json(AuthResponse {
+                            user_id: user.id,
+                            username: user.username,
+                        }));
+                    }
                 }
+                Ok(None) => {}
+                Err(error) => return Err(internal_error(error)),
             }
         }
     }

@@ -36,11 +36,12 @@ pub async fn ws_handler(
     };
 
     let user_id = match sessions::validate(&state, session_id).await {
-        Some(id) => id,
-        None => {
+        Ok(Some(id)) => id,
+        Ok(None) => {
             tracing::warn!("WebSocket: Invalid or expired session_id: {}", session_id);
             return Err(StatusCode::UNAUTHORIZED);
         }
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
     let mut tx = state.db_pool.begin().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

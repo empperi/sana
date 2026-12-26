@@ -456,6 +456,39 @@ async fn test_registration_rolls_back_when_session_creation_fails() {
 }
 
 #[tokio::test]
+async fn test_me_database_error_returns_500() {
+    let ctx = TestContext::new("sana_test_me_database_error").await;
+    let config = Config::load(None);
+    let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
+    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let key = Key::generate();
+    let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
+    let app = create_router(CombinedState {
+        app: app_state.clone(),
+        cookie_key: key.clone(),
+        config,
+    });
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let user = db::users::create_user(&mut tx, "me_db_error_user", "pass").await.unwrap();
+    tx.commit().await.unwrap();
+    let session_id = common::create_test_session(&ctx.pool, user.id).await;
+    let cookie_header = common::make_session_cookie(&key, session_id);
+    app_state.db_pool.close().await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header("Cookie", cookie_header)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
 async fn test_login_cookie_attributes() {
     let ctx = TestContext::new("sana_test_login_cookie_attr").await;
     common::seed_general_channel(&ctx.pool).await;
