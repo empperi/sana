@@ -274,9 +274,9 @@ async fn test_connected_and_subscribe_timeouts_are_independent() {
         },
         buffer,
         timing,
-        &RecordingDelay {
+        Rc::new(RecordingDelay {
             delays: delays.clone(),
-        },
+        }),
     )
     .await;
 
@@ -295,6 +295,10 @@ impl ConnectionDelay for TestDelay {
             tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
         })
     }
+
+    fn spawn(&self, future: ConnectionDelayFuture) {
+        drop(tokio::task::spawn_local(future));
+    }
 }
 
 struct RecordingDelay {
@@ -310,6 +314,10 @@ impl ConnectionDelay for RecordingDelay {
         Box::pin(async move {
             tokio::task::yield_now().await;
         })
+    }
+
+    fn spawn(&self, future: ConnectionDelayFuture) {
+        drop(tokio::task::spawn_local(future));
     }
 }
 
@@ -373,7 +381,7 @@ async fn run_connection_loop(
     buffer: Rc<RefCell<Vec<String>>>,
     timing: ConnectionTiming,
 ) -> ConnectionOutcome {
-    run_connection_loop_with_delay(read, sink, buffer, timing, &TestDelay).await
+    run_connection_loop_with_delay(read, sink, buffer, timing, Rc::new(TestDelay)).await
 }
 
 async fn run_connection_loop_with_delay(
@@ -381,7 +389,7 @@ async fn run_connection_loop_with_delay(
     sink: MockSink,
     buffer: Rc<RefCell<Vec<String>>>,
     timing: ConnectionTiming,
-    delay: &dyn ConnectionDelay,
+    delay: Rc<dyn ConnectionDelay>,
 ) -> ConnectionOutcome {
     let (_tx, mut rx) = futures::channel::mpsc::channel(10);
     let on_message = Callback::from(|_: (String, ChannelEntry)| {});

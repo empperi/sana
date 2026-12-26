@@ -51,6 +51,7 @@ pub type ConnectionDelayFuture = Pin<Box<dyn Future<Output = ()>>>;
 
 pub trait ConnectionDelay {
     fn delay(&self, milliseconds: u64) -> ConnectionDelayFuture;
+    fn spawn(&self, future: ConnectionDelayFuture);
 }
 
 struct BrowserConnectionDelay;
@@ -61,6 +62,10 @@ impl ConnectionDelay for BrowserConnectionDelay {
         Box::pin(async move {
             TimeoutFuture::new(milliseconds).await;
         })
+    }
+
+    fn spawn(&self, future: ConnectionDelayFuture) {
+        spawn_local(future);
     }
 }
 
@@ -150,6 +155,7 @@ struct SubscriptionHandler {
     retry_active: Rc<Cell<bool>>,
     on_success: SubscriptionCallback,
     on_failure: SubscriptionFailureCallback,
+    delay: Rc<dyn ConnectionDelay>,
 }
 
 pub fn split_outgoing_frames(frames: Vec<String>) -> (Vec<String>, Vec<String>) {
@@ -183,6 +189,7 @@ impl WebSocketService {
             let host = location.host().unwrap();
             let ws_url = format!("{}//{}/ws", protocol, host);
             
+            let connection_delay = Rc::new(BrowserConnectionDelay);
             let mut attempts: u32 = 0;
             
             loop {
@@ -208,7 +215,7 @@ impl WebSocketService {
                             write, read, &mut rx, outgoing_buffer_clone.clone(),
                             &on_message, &on_system_message, &on_connected, &on_status_change,
                             subscription_manager_clone.clone(), retry_active_clone.clone(), &on_subscription,
-                            &on_subscription_failure, ConnectionTiming::default(), &BrowserConnectionDelay
+                            &on_subscription_failure, ConnectionTiming::default(), connection_delay.clone()
                         ).fuse() => {
                             connection_result = res;
                         },
@@ -307,7 +314,7 @@ impl WebSocketService {
             on_subscription,
             on_subscription_failure,
             ConnectionTiming::default(),
-            &BrowserConnectionDelay,
+            Rc::new(BrowserConnectionDelay),
         )
         .await
         == ConnectionOutcome::Stable
@@ -328,7 +335,7 @@ impl WebSocketService {
         on_subscription: &SubscriptionCallback,
         on_subscription_failure: &SubscriptionFailureCallback,
         timing: ConnectionTiming,
-        delay: &dyn ConnectionDelay,
+        delay: Rc<dyn ConnectionDelay>,
     ) -> ConnectionOutcome where
         W: Sink<Message, Error = WebSocketError> + Unpin,
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
@@ -341,6 +348,7 @@ impl WebSocketService {
             retry_active: retry_active.clone(),
             on_success: on_subscription.clone(),
             on_failure: on_subscription_failure.clone(),
+            delay: delay.clone(),
         };
         if write.send(Message::Text(stomp::create_connect_frame())).await.is_err() {
             return ConnectionOutcome::Failed;
@@ -353,7 +361,7 @@ impl WebSocketService {
             on_connected,
             on_status_change,
             &subscriptions,
-            delay,
+            delay.as_ref(),
             timing.response_timeout_ms,
         )
         .await
@@ -375,7 +383,7 @@ impl WebSocketService {
             on_connected,
             on_status_change,
             &subscriptions,
-            delay,
+            delay.as_ref(),
             timing.subscribe_response_timeout_ms,
         )
         .await
@@ -778,14 +786,16 @@ impl SubscriptionHandler {
             schedule.request.channel.clone(),
             schedule.message.clone(),
         ));
+        let delay = self.delay.clone();
+        let retry_delay = delay.clone();
         let mut retry_tx = self.retry_tx.clone();
         let retry_active = self.retry_active.clone();
-        spawn_local(async move {
-            TimeoutFuture::new(schedule.delay_ms).await;
+        delay.spawn(Box::pin(async move {
+            retry_delay.delay(u64::from(schedule.delay_ms)).await;
             if retry_active.get() {
                 let _ = retry_tx.send(schedule).await;
             }
-        });
+        }));
     }
 }
 
@@ -852,6 +862,7 @@ fn handle_incoming_frame(
                 message.clone(),
                 permanent,
             );
+            #[cfg(target_arch = "wasm32")]
             web_sys::console::error_1(&format!("STOMP Error: {}", message).into());
         }
     }
