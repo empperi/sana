@@ -1,7 +1,123 @@
 use futures::StreamExt;
+use async_nats::jetstream::AckKind;
 use crate::state::AppState;
 use crate::messages::ChatMessage;
 use uuid::Uuid;
+use std::future::Future;
+use std::time::Duration;
+
+pub const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+pub const READ_MARKER_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+pub const READ_MARKER_MAX_DELIVERIES: i64 = 5;
+
+/// A message-processing failure and its acknowledgement classification.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArchiverError {
+    Permanent(String),
+    Transient(String),
+    MessageNotFound,
+}
+
+impl std::fmt::Display for ArchiverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Permanent(message) | Self::Transient(message) => f.write_str(message),
+        Self::MessageNotFound => f.write_str("message does not exist yet"),
+        }
+    }
+}
+
+/// The acknowledgement action for a processed message.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AckDecision {
+    Ack,
+    Redeliver,
+    Nak,
+}
+
+/// Returns whether a successful or permanently failed message should be acknowledged.
+pub fn ack_decision(result: &Result<(), ArchiverError>) -> AckDecision {
+    match result {
+        Ok(()) | Err(ArchiverError::Permanent(_)) => AckDecision::Ack,
+        Err(ArchiverError::MessageNotFound) => AckDecision::Nak,
+        Err(ArchiverError::Transient(_)) => AckDecision::Redeliver,
+    }
+}
+
+/// Processes stream items until an error item is returned to the caller.
+pub async fn process_stream<S, M, E, H, Fut>(
+    messages: S,
+    mut handler: H,
+) -> Result<(), E>
+where
+    S: futures::Stream<Item = Result<M, E>> + Unpin,
+    H: FnMut(M) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut messages = messages;
+    while let Some(item) = messages.next().await {
+        match item {
+            Ok(message) => handler(message).await,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Runs a handler and acknowledges the message only when the result permits it.
+pub async fn run_with_ack<F, Fut, A, Afut>(
+    handler: F,
+    ack: A,
+) -> Result<(), ArchiverError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), ArchiverError>>,
+    A: FnOnce(AckDecision) -> Afut,
+    Afut: Future<Output = ()>,
+{
+    let result = handler().await;
+    let decision = ack_decision(&result);
+    ack(decision).await;
+    result
+}
+
+fn classify_sql(context: &str, error: sqlx::Error) -> ArchiverError {
+    let sqlstate = error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .map(|code| code.to_string());
+    let permanent = matches!(&error, sqlx::Error::RowNotFound)
+        || sqlstate.as_deref().is_some_and(|code| {
+            code.starts_with("22") || code.starts_with("23")
+        });
+    let message = match sqlstate {
+        Some(code) => format!("{} (SQLSTATE {}): {}", context, code, error),
+        None => format!("{}: {}", context, error),
+    };
+    if permanent {
+        ArchiverError::Permanent(message)
+    } else {
+        ArchiverError::Transient(message)
+    }
+}
+
+pub async fn process_payload(
+    channel_name: &str,
+    payload: &str,
+    sequence: u64,
+    state: &AppState,
+) -> Result<(), ArchiverError> {
+    if channel_name == "system.channels" {
+        handle_system_channel_message(payload, state).await
+    } else {
+        handle_chat_entry_message(channel_name, payload, sequence, state).await
+    }
+}
 
 /// Starts the PostgreSQL archiver background task.
 /// This task subscribes to the NATS JetStream "SANA" stream using a durable consumer
@@ -11,80 +127,151 @@ pub async fn start(state: AppState) {
 }
 
 pub async fn start_with_durable(state: AppState, durable_name: String) {
-    let jetstream = state.jetstream.clone();
-    
-    let deliver_policy = match jetstream.get_stream("SANA").await {
-        Ok(mut stream) => {
-            let info = stream.info().await.ok();
-            let first_stream_seq = info.map(|i| i.state.first_sequence).unwrap_or(1);
-            
-            let tx = state.db_pool.begin().await.ok();
-            let last_db_seq = if let Some(mut t) = tx {
-                crate::db::messages::get_max_seq(&mut t).await.unwrap_or(None)
+    start_with_durable_and_stream(
+        state,
+        durable_name,
+        crate::logic::stream::DEFAULT_STREAM_NAME.to_string(),
+        "topic".to_string(),
+    )
+    .await;
+}
+
+async fn initialize_deliver_policy(
+    state: &AppState,
+    stream_name: &str,
+    subject_prefix: &str,
+) -> anyhow::Result<async_nats::jetstream::consumer::DeliverPolicy> {
+    crate::logic::stream::ensure_stream_with_subjects(
+        &state.jetstream,
+        &state.db_pool,
+        stream_name,
+        vec![format!("{subject_prefix}.>")],
+    )
+    .await?;
+
+    let mut stream = state.jetstream.get_stream(stream_name).await?;
+    let info = stream.info().await?;
+    let first_stream_seq = info.state.first_sequence;
+    let mut tx = state.db_pool.begin().await?;
+    let last_db_seq = crate::db::messages::get_max_seq(&mut tx).await?;
+    tx.commit().await?;
+
+    match last_db_seq {
+        Some(db_seq) => {
+            let next_seq = db_seq
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("database sequence overflow"))?;
+            if next_seq >= first_stream_seq {
+                Ok(async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
+                    start_sequence: next_seq,
+                })
             } else {
-                None
-            };
-
-            match last_db_seq {
-                Some(db_seq) if db_seq + 1 >= first_stream_seq => {
-                    async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence { start_sequence: db_seq + 1 }
-                },
-                _ => async_nats::jetstream::consumer::DeliverPolicy::All
+                Ok(async_nats::jetstream::consumer::DeliverPolicy::All)
             }
-        },
-        Err(e) => {
-            tracing::error!("Archiver: Failed to get stream: {}", e);
-            async_nats::jetstream::consumer::DeliverPolicy::All
         }
-    };
+        None => Ok(async_nats::jetstream::consumer::DeliverPolicy::All),
+    }
+}
 
-    tracing::info!("Archiver: Starting with durable '{}' and deliver policy: {:?}", durable_name, deliver_policy);
-
-    // Create a pull consumer with a durable_name to ensure we don't miss messages
-    let stream = match jetstream.get_stream("SANA").await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("Archiver: Failed to get stream for consumer: {}", e);
-            return;
-        }
-    };
-
-    let consumer = match stream.get_or_create_consumer(
-            &durable_name,
-            async_nats::jetstream::consumer::pull::Config {
-                durable_name: Some(durable_name.clone()),
-                deliver_policy,
-                ..Default::default()
-            }
-        )
-        .await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("Archiver: Failed to create/get consumer: {}", e);
-                return;
-            }
-        };
-
-    let mut messages = match consumer.messages().await {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::error!("Archiver: Failed to get message stream from consumer: {}", e);
-            return;
-        }
-    };
+pub async fn start_with_durable_and_stream(
+    state: AppState,
+    durable_name: String,
+    stream_name: String,
+    subject_prefix: String,
+) {
+    let jetstream = state.jetstream.clone();
 
     tokio::spawn(async move {
+        let deliver_policy = loop {
+            match initialize_deliver_policy(&state, &stream_name, &subject_prefix).await {
+                Ok(policy) => break policy,
+                Err(error) => {
+                    tracing::error!(
+                        "Archiver: Stream initialization failed: {error}. Retrying in {:?}",
+                        RECONNECT_DELAY
+                    );
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                }
+            }
+        };
+        tracing::info!("Archiver: Starting with durable '{}' and deliver policy: {:?}", durable_name, deliver_policy);
         tracing::info!("Archiver: Background task started");
-        while let Some(Ok(message)) = messages.next().await {
-            handle_message(message, &state).await;
+        loop {
+            let stream = match jetstream.get_stream(&stream_name).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::error!(
+                        "Archiver: Failed to get stream '{}': {}. Attempting recovery",
+                        stream_name,
+                        e
+                    );
+                    if let Err(recovery_error) = crate::logic::stream::ensure_stream_with_subjects(
+                        &jetstream,
+                        &state.db_pool,
+                        &stream_name,
+                        vec![format!("{subject_prefix}.>")],
+                    )
+                    .await
+                    {
+                        tracing::error!("Archiver: Stream recovery failed: {recovery_error}");
+                    }
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+            };
+
+            let consumer = match stream.get_or_create_consumer(
+                &durable_name,
+                async_nats::jetstream::consumer::pull::Config {
+                    durable_name: Some(durable_name.clone()),
+                    deliver_policy,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                Ok(consumer) => consumer,
+                Err(e) => {
+                    tracing::error!("Archiver: Failed to create/get consumer: {}. Retrying", e);
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+            };
+
+            let messages = match consumer.messages().await {
+                Ok(messages) => messages,
+                Err(e) => {
+                    tracing::error!(
+                        "Archiver: Failed to get message stream from consumer: {}. Retrying",
+                        e
+                    );
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+            };
+
+            match process_stream(messages, |message| {
+                handle_message(message, &state, &subject_prefix)
+            })
+            .await
+            {
+                Ok(()) => tracing::warn!("Archiver: Message stream ended; reconnecting"),
+                Err(e) => tracing::error!("Archiver: Message stream failed: {}. Reconnecting", e),
+            }
+            tokio::time::sleep(RECONNECT_DELAY).await;
         }
     });
 }
 
-async fn handle_message(message: async_nats::jetstream::message::Message, state: &AppState) {
+async fn handle_message(
+    message: async_nats::jetstream::message::Message,
+    state: &AppState,
+    subject_prefix: &str,
+) {
     let subject = message.subject.to_string();
     tracing::debug!("Archiver: Received message on subject: {}", subject);
-    let Some(encoded_channel_name) = subject.strip_prefix("topic.") else { 
+    let prefix = format!("{subject_prefix}.");
+    let Some(encoded_channel_name) = subject.strip_prefix(&prefix) else {
         tracing::warn!("Archiver: Received message with invalid subject: {}", subject);
         let _ = message.ack().await;
         return; 
@@ -110,44 +297,87 @@ async fn handle_message(message: async_nats::jetstream::message::Message, state:
         }
     };
     let sequence = info.stream_sequence;
+    let delivered = info.delivered;
 
-    let result = if channel_name == "system.channels" {
-        handle_system_channel_message(&payload, state).await
-    } else {
-        handle_chat_entry_message(&channel_name, &payload, sequence, state).await
-    };
-
-    match result {
-        Ok(_) => {
-            let _ = message.ack().await;
-        }
-        Err(e) => {
-            tracing::error!("Archiver: Permanent failure processing message {}: {}. Acking to avoid poison message.", sequence, e);
-            let _ = message.ack().await;
-        }
-    }
+    let _ = run_with_ack(
+        || async {
+            let result = process_payload(&channel_name, &payload, sequence, state).await;
+            match &result {
+                Ok(()) => {}
+                Err(ArchiverError::Permanent(e)) => {
+                    tracing::error!(
+                        "Archiver: permanent failure sequence={} channel={}: {}. Ack requested.",
+                        sequence,
+                        channel_name,
+                        e
+                    );
+                }
+                Err(ArchiverError::Transient(e)) => {
+                    tracing::error!(
+                        "Archiver: transient failure sequence={} channel={}: {}. Leaving unacknowledged.",
+                        sequence,
+                        channel_name,
+                        e
+                    );
+                }
+                Err(ArchiverError::MessageNotFound) => {
+                    tracing::debug!(
+                        "Archiver: read marker message is not archived yet; scheduling redelivery"
+                    );
+                }
+            }
+            result
+        },
+        |decision| async move {
+            match decision {
+                AckDecision::Ack => {
+                    let _ = message.ack().await;
+                }
+                AckDecision::Nak => {
+                    if delivered >= READ_MARKER_MAX_DELIVERIES {
+                        tracing::error!(
+                            "Archiver: read marker message {} still missing after {} deliveries; acknowledging",
+                            sequence,
+                            delivered
+                        );
+                        let _ = message.ack().await;
+                    } else {
+                        let delay = usize::try_from(delivered.saturating_sub(1))
+                            .ok()
+                            .and_then(|index| READ_MARKER_RETRY_DELAYS.get(index))
+                            .copied()
+                            .or_else(|| READ_MARKER_RETRY_DELAYS.last().copied())
+                            .unwrap_or_default();
+                        let _ = message.ack_with(AckKind::Nak(Some(delay))).await;
+                    }
+                }
+                AckDecision::Redeliver => {}
+            }
+        },
+    )
+    .await;
 }
 
-async fn handle_system_channel_message(payload: &str, state: &AppState) -> Result<(), String> {
+async fn handle_system_channel_message(payload: &str, state: &AppState) -> Result<(), ArchiverError> {
     let channel = serde_json::from_str::<crate::db::channels::Channel>(payload)
-        .map_err(|e| format!("Failed to parse channel: {}", e))?;
-    
+        .map_err(|e| ArchiverError::Permanent(format!("Failed to parse channel: {}", e)))?;
+
     let mut tx = state.db_pool.begin().await
-        .map_err(|e| format!("Failed to start transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to start transaction", e))?;
 
     crate::db::channels::insert_channel(&mut tx, &channel).await
-        .map_err(|e| format!("Failed to insert channel into DB: {}", e))?;
+        .map_err(|e| classify_sql("Failed to insert channel into DB", e))?;
 
     tx.commit().await
-        .map_err(|e| format!("Failed to commit channel transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to commit channel transaction", e))?;
 
     tracing::debug!("Archiver: Successfully archived channel {}", channel.name);
     Ok(())
 }
 
-async fn handle_chat_entry_message(channel_name: &str, payload: &str, sequence: u64, state: &AppState) -> Result<(), String> {
+async fn handle_chat_entry_message(channel_name: &str, payload: &str, sequence: u64, state: &AppState) -> Result<(), ArchiverError> {
     let entry = serde_json::from_str::<crate::messages::ChannelEntry>(payload)
-        .map_err(|e| format!("Failed to parse ChannelEntry: {}", e))?;
+        .map_err(|e| ArchiverError::Permanent(format!("Failed to parse ChannelEntry: {}", e)))?;
 
     match entry {
         crate::messages::ChannelEntry::Message(chat_msg) => {
@@ -170,16 +400,16 @@ async fn archive_join_event(
     user_id: Uuid,
     username: String,
     timestamp: chrono::DateTime<chrono::Utc>,
-    state: &AppState
-) -> Result<(), String> {
+    state: &AppState,
+) -> Result<(), ArchiverError> {
     let mut tx = state.db_pool.begin().await
-        .map_err(|e| format!("Failed to start transaction: {}", e))?;
-    
+        .map_err(|e| classify_sql("Failed to start transaction", e))?;
+
     let channel_id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM channels WHERE name = $1")
         .bind(channel_name)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to resolve channel ID: {}", e))?;
+        .map_err(|e| classify_sql("Failed to resolve channel ID", e))?;
 
     let chat_msg = ChatMessage {
         id,
@@ -193,37 +423,60 @@ async fn archive_join_event(
         attachments: Vec::new(),
     };
 
-    crate::db::messages::insert_message_with_fk_check(&mut tx, sequence, &chat_msg).await
-        .map_err(|e| format!("Failed to archive join event: {}", e))?;
+    let outcome = crate::db::messages::insert_message_with_fk_check(&mut tx, sequence, &chat_msg).await
+        .map_err(|e| classify_sql("Failed to archive join event", e))?;
+    if outcome == crate::db::messages::InsertMessageOutcome::Skipped {
+        return Ok(());
+    }
 
     tx.commit().await
-        .map_err(|e| format!("Failed to commit join event transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to commit join event transaction", e))?;
 
     Ok(())
 }
 
 async fn archive_chat_message(
-    sequence: u64, 
-    chat_msg: ChatMessage, 
-    state: &AppState
-) -> Result<(), String> {
+    sequence: u64,
+    chat_msg: ChatMessage,
+    state: &AppState,
+) -> Result<(), ArchiverError> {
     let mut tx = state.db_pool.begin().await
-        .map_err(|e| format!("Failed to start transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to start transaction", e))?;
 
-    crate::db::messages::insert_message_with_fk_check(&mut tx, sequence, &chat_msg).await
-        .map_err(|e| format!("Failed to insert message: {}", e))?;
+    let outcome = crate::db::messages::insert_message_with_fk_check(&mut tx, sequence, &chat_msg).await
+        .map_err(|e| classify_sql("Failed to insert message", e))?;
+    if outcome == crate::db::messages::InsertMessageOutcome::Skipped {
+        return Ok(());
+    }
 
     // Link attachments if present
     if !chat_msg.attachments.is_empty() {
         let attachment_ids: Vec<Uuid> = chat_msg.attachments.iter().map(|a| a.id).collect();
-        crate::db::attachments::link_attachments_to_message(&mut tx, &attachment_ids, chat_msg.id, chat_msg.user_id).await
-            .map_err(|e| format!("Failed to link attachments: {}", e))?;
+        let rejected = crate::db::attachments::link_attachments_to_message(
+            &mut tx,
+            &attachment_ids,
+            chat_msg.id,
+            chat_msg.user_id,
+        )
+        .await
+        .map_err(|e| classify_sql("Failed to link attachments", e))?;
+        for attachment_id in rejected {
+            tracing::warn!(
+                "Archiver: Attachment {} was not linked to message {}; skipping it",
+                attachment_id,
+                chat_msg.id
+            );
+        }
     }
 
     tx.commit().await
-        .map_err(|e| format!("Failed to commit transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to commit transaction", e))?;
 
-    tracing::debug!("Archiver: Successfully archived message {} on channel {}", sequence, chat_msg.channel_id);
+    tracing::debug!(
+        "Archiver: Successfully archived message {} on channel {}",
+        sequence,
+        chat_msg.channel_id
+    );
     Ok(())
 }
 
@@ -231,16 +484,23 @@ async fn archive_read_marker(
     channel_name: &str,
     user_id: Uuid,
     message_id: Uuid,
-    state: &AppState
-) -> Result<(), String> {
+    state: &AppState,
+) -> Result<(), ArchiverError> {
     let mut tx = state.db_pool.begin().await
-        .map_err(|e| format!("Failed to start transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to start transaction", e))?;
 
-    crate::db::messages::update_last_message_read_by_name(&mut tx, channel_name, user_id, message_id).await
-        .map_err(|e| format!("Failed to update read marker in DB: {}", e))?;
+    crate::db::messages::update_last_message_read_by_name(&mut tx, channel_name, user_id, message_id)
+        .await
+        .map_err(|error| {
+            if matches!(&error, sqlx::Error::RowNotFound) {
+                ArchiverError::MessageNotFound
+            } else {
+                classify_sql("Failed to update read marker in DB", error)
+            }
+        })?;
 
     tx.commit().await
-        .map_err(|e| format!("Failed to commit read marker transaction: {}", e))?;
+        .map_err(|e| classify_sql("Failed to commit read marker transaction", e))?;
 
     Ok(())
 }

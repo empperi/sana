@@ -1,0 +1,20 @@
+tools:
+  approvalMode: write
+  approval:
+    commit: allow
+bash:
+  allowCompoundCommands: true
+  gitGuard: true
+  patterns:
+    - { match: "git push*", approval: prompt }
+    - { match: "git reset*", approval: prompt }
+    - { match: "git add *", approval: allow }
+    - { match: "git commit*--amend*", approval: prompt }
+    - { match: "git commit*--no-verify*", approval: prompt }
+    - { match: "git commit *", approval: allow }
+    - { match: "git status*", approval: allow }
+    - { match: "git diff*", approval: allow }
+    - { match: "git log*", approval: allow }
+    - { match: "cargo test*", approval: allow }
+    - { match: "cargo clippy*", approval: allow }
+    - { match: "npx playwright test*", approval: allow }

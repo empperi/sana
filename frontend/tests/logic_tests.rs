@@ -1,7 +1,11 @@
 use frontend::logic::*;
-use frontend::types::{ChatMessage, Channel, ChannelEntry, MessageType};
+use frontend::types::{AttachmentMeta, ChatMessage, Channel, ChannelEntry, MessageType};
+use frontend::services::websocket::{SendError, StompClient, TestStompClient};
 use uuid::Uuid;
 use chrono::Utc;
+use std::cell::RefCell;
+use std::rc::Rc;
+use yew::prelude::Callback;
 
 #[test]
 fn test_initial_state() {
@@ -448,4 +452,124 @@ fn test_handle_read_marker_other_user_ignored() {
     state.handle_message("General".to_string(), marker);
     
     assert_eq!(state.last_read_message_map.get("General"), None);
+}
+
+#[test]
+fn test_handle_send_message_missing_service_does_not_change_pending_state() {
+    let mut state = ChatState::new();
+    let attachment = test_attachment();
+    state.pending_attachments.push(attachment.clone());
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = recording_dispatch(actions.clone());
+
+    let result = handle_send_message(
+        "hello".to_string(),
+        &state,
+        &dispatch,
+        None::<&TestStompClient>,
+    );
+
+    assert!(result.is_err());
+    assert!(actions.borrow().is_empty());
+    assert_eq!(state.pending_attachments, vec![attachment]);
+}
+
+#[test]
+fn test_handle_send_message_persistent_failure_preserves_frame_and_state() {
+    let mut state = ChatState::new();
+    let attachment = test_attachment();
+    state.pending_attachments.push(attachment.clone());
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = recording_dispatch(actions.clone());
+    let client = FailingStompClient;
+
+    let result = handle_send_message("hello".to_string(), &state, &dispatch, Some(&client));
+
+    let error = result.unwrap_err();
+    assert_eq!(error.message, "channel closed");
+    assert!(error.frame.starts_with("SEND\n"));
+    assert!(error.frame.contains("hello"));
+    assert!(error.frame.contains(&attachment.id.to_string()));
+    assert!(actions.borrow().is_empty());
+    assert_eq!(state.pending_attachments, vec![attachment]);
+}
+
+#[test]
+fn test_logout_method_resets_state_and_advances_generation() {
+    let mut state = ChatState::new();
+    state.username = "Alice".to_string();
+    state.user_id = Uuid::new_v4();
+    state.pending_attachments.push(test_attachment());
+    state.messages.insert("General".to_string(), Vec::new());
+    let generation = state.generation;
+
+    state.logout();
+
+    assert_eq!(state.generation, generation + 1);
+    assert_eq!(state.username, "");
+    assert!(state.user_id.is_nil());
+    assert!(state.pending_attachments.is_empty());
+    assert!(state.messages.is_empty());
+}
+
+#[test]
+fn test_handle_send_message_success_adds_pending_message_and_clears_attachments() {
+    let mut state = ChatState::new();
+    let attachment = test_attachment();
+    state.pending_attachments.push(attachment.clone());
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = recording_dispatch(actions.clone());
+    let client = TestStompClient {
+        sent_frames: Rc::new(RefCell::new(Vec::new())),
+    };
+
+    let result = handle_send_message("hello".to_string(), &state, &dispatch, Some(&client));
+
+    assert!(result.is_ok());
+    assert_eq!(client.sent_frames.borrow().len(), 1);
+    assert_eq!(actions.borrow().len(), 2);
+    assert!(matches!(actions.borrow()[0], ChatAction::AddPendingMessage { .. }));
+    assert!(matches!(actions.borrow()[1], ChatAction::ClearPendingAttachments));
+}
+
+#[test]
+fn test_attachment_upload_completion_uses_generation_guard() {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = recording_dispatch(actions.clone());
+
+    handle_attachment_upload_result(Ok(test_attachment()), dispatch, 7);
+
+    let actions = actions.borrow();
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        ChatAction::IfGeneration { generation, action } => {
+            assert_eq!(*generation, 7);
+            assert!(matches!(action.as_ref(), ChatAction::AddPendingAttachment(_)));
+        }
+        other => panic!("expected generation-guarded upload action, got {other:?}"),
+    }
+}
+
+struct FailingStompClient;
+
+impl StompClient for FailingStompClient {
+    fn try_send(&self, frame: String) -> Result<(), SendError> {
+        Err(SendError {
+            frame,
+            message: "channel closed".to_string(),
+        })
+    }
+}
+
+fn recording_dispatch(actions: Rc<RefCell<Vec<ChatAction>>>) -> Callback<ChatAction> {
+    Callback::from(move |action| actions.borrow_mut().push(action))
+}
+
+fn test_attachment() -> AttachmentMeta {
+    AttachmentMeta {
+        id: Uuid::new_v4(),
+        original_filename: "test.txt".to_string(),
+        file_size: 4,
+        mime_type: "text/plain".to_string(),
+    }
 }

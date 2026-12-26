@@ -2,6 +2,7 @@ use yew::prelude::*;
 use gloo_net::http::Request;
 use web_sys::RequestCredentials;
 use crate::state::{ChatStateContext, ChatAction};
+use crate::logic::dispatch_for_generation;
 use gloo_timers::future::TimeoutFuture;
 use futures::FutureExt;
 
@@ -27,7 +28,7 @@ pub fn use_channels(
     auth_check_done: bool,
 ) {
     let ctx = use_context::<ChatStateContext>().expect("ChatStateContext not found");
-    let dispatch = ctx.dispatch.clone();
+    let dispatch = dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
 
     use_effect_with(auth_check_done, move |&done| {
         if done {

@@ -1,6 +1,8 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 use chrono::{Utc, Duration};
+use std::sync::atomic::Ordering;
+
 use crate::state::AppState;
 use crate::db::sessions as db_sessions;
 
@@ -14,47 +16,60 @@ pub async fn start_session(pool: &PgPool, user_id: Uuid) -> Result<Uuid, sqlx::E
     Ok(session.id)
 }
 
-pub async fn validate(state: &AppState, session_id: Uuid) -> Option<Uuid> {
-    // 1. Check cache
+/// A logout counter detects validation queries that overlap a committed logout.
+/// Cache entries are replica-local; another replica's logout can take up to 60 seconds to propagate.
+pub async fn validate(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let now = Utc::now();
+
     if let Some(entry) = state.session_cache.get(&session_id) {
-        let (user_id, cached_at) = *entry;
-        if Utc::now() - cached_at < Duration::seconds(60) {
-            return Some(user_id);
+        let cached = *entry;
+        if cached.expires_at <= now {
+            drop(entry);
+            state.session_cache.remove(&session_id);
+            return Ok(None);
         }
-        // Evict stale entry (> 60s) before DB lookup
+        if now - cached.cached_at < Duration::seconds(60) {
+            return Ok(Some(cached.user_id));
+        }
+        // Keep a stale entry until the DB result; a DB error must not evict it.
         drop(entry);
-        state.session_cache.remove(&session_id);
     }
 
-    // 2. Check DB
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return None,
-    };
-
+    let logout_counter = state.logout_counter.load(Ordering::SeqCst);
+    let mut tx = state.db_pool.begin().await?;
     match db_sessions::get_valid_session(&mut tx, session_id).await {
         Ok(Some(session)) => {
-            let _ = tx.commit().await;
-            state.session_cache.insert(session_id, (session.user_id, Utc::now()));
-            Some(session.user_id)
+            tx.commit().await?;
+            state.session_cache.insert(
+                session_id,
+                crate::state::SessionCacheEntry {
+                    user_id: session.user_id,
+                    cached_at: Utc::now(),
+                    expires_at: session.expires_at,
+                },
+            );
+            if state.logout_counter.load(Ordering::SeqCst) != logout_counter {
+                state.session_cache.remove(&session_id);
+            }
+            Ok(Some(session.user_id))
         }
         Ok(None) => {
-            // Commit transaction so lazy delete of expired session is persisted
-            let _ = tx.commit().await;
+            tx.commit().await?;
             state.session_cache.remove(&session_id);
-            None
+            Ok(None)
         }
-        Err(_) => {
-            state.session_cache.remove(&session_id);
-            None
-        }
+        Err(error) => Err(error),
     }
 }
 
 pub async fn end_session(state: &AppState, session_id: Uuid) -> Result<(), sqlx::Error> {
-    state.session_cache.remove(&session_id);
     let mut tx = state.db_pool.begin().await?;
     db_sessions::delete_session(&mut tx, session_id).await?;
     tx.commit().await?;
+    state.logout_counter.fetch_add(1, Ordering::SeqCst);
+    state.session_cache.remove(&session_id);
     Ok(())
 }

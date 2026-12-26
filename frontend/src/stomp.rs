@@ -5,7 +5,22 @@ pub enum StompFrame {
     Connected { username: String, user_id: Uuid },
     Message { destination: String, body: String, seq: Option<u64> },
     Receipt { receipt_id: String },
-    Error(String),
+    Error {
+        message: String,
+        destination: Option<String>,
+        receipt_id: Option<String>,
+        permanent: bool,
+    },
+}
+
+fn split_frame(text: &str) -> (&str, &str) {
+    if let Some(index) = text.find("\r\n\r\n") {
+        (&text[..index], &text[index + 4..])
+    } else if let Some(index) = text.find("\n\n") {
+        (&text[..index], &text[index + 2..])
+    } else {
+        (text, "")
+    }
 }
 
 pub fn parse_frame(text: &str) -> Option<StompFrame> {
@@ -34,6 +49,34 @@ pub fn parse_frame(text: &str) -> Option<StompFrame> {
         if !receipt_id.is_empty() {
             return Some(StompFrame::Receipt { receipt_id });
         }
+    } else if text.starts_with("ERROR") {
+        let (headers, body) = split_frame(text);
+        let mut message = String::new();
+        let mut destination = None;
+        let mut receipt_id = None;
+        let mut permanent = false;
+        for line in headers.lines() {
+            if let Some(value) = line.strip_prefix("message:") {
+                message = value.trim().to_string();
+            } else if let Some(value) = line.strip_prefix("destination:") {
+                let value = value.trim();
+                destination = (!value.is_empty()).then(|| value.to_string());
+            } else if let Some(value) = line.strip_prefix("receipt-id:") {
+                let value = value.trim();
+                receipt_id = (!value.is_empty()).then(|| value.to_string());
+            } else if let Some(value) = line.strip_prefix("permanent:") {
+                permanent = value.trim() == "true";
+            }
+        }
+        if message.is_empty() {
+            message = body.trim_end_matches('\0').to_string();
+        }
+        return Some(StompFrame::Error {
+            message,
+            destination,
+            receipt_id,
+            permanent,
+        });
     } else if text.starts_with("MESSAGE") {
         let mut destination = String::new();
         let mut seq = None;

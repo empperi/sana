@@ -76,6 +76,19 @@ fn test_parse_send_with_headers() {
 }
 
 #[test]
+fn test_parse_destination_with_colons_and_unicode() {
+    for channel in ["team:alpha", "café", "a:b:c"] {
+        let frame = format!("SUBSCRIBE\ndestination:/topic/{channel}\n\n\0");
+        match parse(&frame) {
+            StompCommand::Subscribe { destination, .. } => {
+                assert_eq!(destination, format!("/topic/{channel}"));
+            }
+            other => panic!("expected subscribe, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn test_parse_unknown() {
     assert_eq!(parse("FOOBAR\n\n"), StompCommand::Unknown);
     assert_eq!(parse(""), StompCommand::Unknown);

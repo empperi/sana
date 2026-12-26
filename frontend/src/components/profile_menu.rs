@@ -7,6 +7,8 @@ use crate::Route;
 use web_sys::RequestCredentials;
 use gloo_timers::future::TimeoutFuture;
 use futures::FutureExt;
+use crate::state::{ChatStateContext, ChatAction};
+use crate::logic::dispatch_for_generation;
 
 #[derive(Properties, PartialEq)]
 pub struct ProfileMenuProps {
@@ -18,6 +20,9 @@ pub fn profile_menu(props: &ProfileMenuProps) -> Html {
     let is_open = use_state(|| false);
     let menu_ref = use_node_ref();
     let navigator = use_navigator().unwrap();
+    let ctx = use_context::<ChatStateContext>().expect("ChatStateContext not found");
+    let dispatch = dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
+    let logout_error = use_state(|| None::<String>);
 
     {
         let is_open = is_open.clone();
@@ -49,24 +54,43 @@ pub fn profile_menu(props: &ProfileMenuProps) -> Html {
     let logout = {
         let is_open = is_open.clone();
         let navigator = navigator.clone();
+        let dispatch = dispatch.clone();
+        let logout_error = logout_error.clone();
         Callback::from(move |_| {
             let is_open = is_open.clone();
             let navigator = navigator.clone();
+            let dispatch = dispatch.clone();
+            let logout_error = logout_error.clone();
+            logout_error.set(None);
             wasm_bindgen_futures::spawn_local(async move {
                 let request_fut = Request::post(&crate::get_api_url("/api/auth/logout"))
                     .credentials(RequestCredentials::Include)
                     .send();
 
-                let _ = futures::select! {
+                let response = futures::select! {
                     r = request_fut.fuse() => r,
                     _ = TimeoutFuture::new(10000).fuse() => {
-                        gloo_console::error!("Logout request timed out");
                         Err(gloo_net::Error::GlooError("Timeout".to_string()))
                     }
                 };
-                
-                is_open.set(false);
-                navigator.push(&Route::Login);
+
+                match response {
+                    Ok(response) if response.ok() => {
+                        dispatch.emit(ChatAction::Logout);
+                        is_open.set(false);
+                        navigator.push(&Route::Login);
+                    }
+                    Ok(response) => {
+                        logout_error.set(Some(format!(
+                            "Logout failed (Status: {})",
+                            response.status()
+                        )));
+                    }
+                    Err(error) => {
+                        gloo_console::error!(format!("Logout failed: {}", error));
+                        logout_error.set(Some("Logout failed. Try again.".to_string()));
+                    }
+                }
             });
         })
     };
@@ -98,6 +122,11 @@ pub fn profile_menu(props: &ProfileMenuProps) -> Html {
                     <button class="dropdown-item" data-testid="logout-button" onclick={logout}>
                         { "Logout" }
                     </button>
+                    if let Some(error) = logout_error.as_ref() {
+                        <div class="logout-error" data-testid="logout-error" style="color: red; padding: 4px;">
+                            { error }
+                        </div>
+                    }
                 </div>
             }
         </div>

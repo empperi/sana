@@ -8,6 +8,7 @@ pub mod stomp;
 pub mod logic;
 pub mod hooks;
 pub mod attachment_handlers;
+pub mod subscription;
 
 #[derive(Clone, Routable, PartialEq)]
 pub enum Route {

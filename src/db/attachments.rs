@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use sqlx::{Postgres, Transaction, Row};
 use uuid::Uuid;
 use crate::messages::AttachmentMeta;
@@ -56,14 +57,17 @@ pub async fn get_attachment_by_id_and_uploader(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     uploaded_by: Uuid,
+    message_id: Uuid,
 ) -> Result<Option<AttachmentMeta>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, original_filename, file_size, mime_type 
          FROM attachments 
-         WHERE id = $1 AND uploaded_by = $2"
+         WHERE id = $1 AND uploaded_by = $2
+           AND (message_id IS NULL OR message_id = $3)"
     )
     .bind(id)
     .bind(uploaded_by)
+    .bind(message_id)
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -162,17 +166,25 @@ pub async fn link_attachments_to_message(
     attachment_ids: &[Uuid],
     message_id: Uuid,
     user_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let rows = sqlx::query(
         "UPDATE attachments 
          SET message_id = $1 
-         WHERE id = ANY($2) AND uploaded_by = $3"
+         WHERE id = ANY($2) AND uploaded_by = $3
+           AND (message_id IS NULL OR message_id = $1)
+         RETURNING id"
     )
     .bind(message_id)
     .bind(attachment_ids)
     .bind(user_id)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
 
-    Ok(())
+    let linked_ids: HashSet<Uuid> = rows.iter().map(|row| row.get("id")).collect();
+    let rejected = attachment_ids
+        .iter()
+        .copied()
+        .filter(|id| !linked_ids.contains(id))
+        .collect();
+    Ok(rejected)
 }

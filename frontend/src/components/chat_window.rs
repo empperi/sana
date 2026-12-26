@@ -8,6 +8,7 @@ use crate::hooks::use_chat_scroll;
 use uuid::Uuid;
 use crate::state::ChatStateContext;
 use crate::logic::ChatAction;
+use crate::services::websocket::SendError;
 use web_sys::{DragEvent, ClipboardEvent};
 use wasm_bindgen::JsCast;
 
@@ -16,7 +17,7 @@ pub struct ChatWindowProps {
     pub current_channel: String,
     pub messages: Vec<ChannelEntry>,
     pub current_username: String,
-    pub on_send_message: Callback<String>,
+    pub on_send_message: Callback<String, Result<(), SendError>>,
     pub on_mark_read: Callback<(String, Uuid)>,
     pub on_toggle_sidebar: Callback<()>,
     pub on_load_history: Callback<(String, Option<chrono::DateTime<Utc>>)>,
@@ -27,6 +28,7 @@ pub fn chat_window(props: &ChatWindowProps) -> Html {
     let ctx = use_context::<ChatStateContext>().expect("No ChatStateContext found");
     
     let input_value = use_state(String::new);
+    let send_error = use_state(|| None::<SendError>);
     let input_ref = use_node_ref();
     let file_input_ref = use_node_ref();
 
@@ -112,6 +114,7 @@ pub fn chat_window(props: &ChatWindowProps) -> Html {
 
     let on_submit = {
         let input_value = input_value.clone();
+        let send_error = send_error.clone();
         let on_send_message = props.on_send_message.clone();
         let has_attachments = !ctx.state.pending_attachments.is_empty();
 
@@ -119,8 +122,13 @@ pub fn chat_window(props: &ChatWindowProps) -> Html {
             e.prevent_default();
             let text = (*input_value).clone();
             if !text.is_empty() || has_attachments {
-                on_send_message.emit(text);
-                input_value.set(String::new());
+                match on_send_message.emit(text) {
+                    Ok(()) => {
+                        input_value.set(String::new());
+                        send_error.set(None);
+                    }
+                    Err(error) => send_error.set(Some(error)),
+                }
             }
         })
     };
@@ -216,6 +224,11 @@ pub fn chat_window(props: &ChatWindowProps) -> Html {
                 </div>
             }
             <footer data-testid="chat-footer">
+                if let Some(error) = send_error.as_ref() {
+                    <div class="send-error" data-testid="send-error" style="color: red; padding: 4px;">
+                        { &error.message }
+                    </div>
+                }
                 if let Some(err) = &ctx.state.attachment_error {
                     <div class="attachment-error" data-testid="attachment-error" style="color: red; padding: 4px;">{ err }</div>
                 }

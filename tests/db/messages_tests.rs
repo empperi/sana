@@ -110,6 +110,75 @@ async fn test_message_insertion_idempotency() {
     assert_eq!(count.0, 1, "Duplicate insertion should be ignored due to idempotency");
 }
 
+#[tokio::test]
+async fn test_update_last_message_read_is_monotonic() {
+    let ctx = TestContext::new("sana_test_read_marker_monotonic").await;
+    let (user_id, channel_id, older_id) = setup_user_channel_and_message(&ctx.pool).await;
+    let newer_id = insert_message_with_seq(&ctx.pool, user_id, channel_id, "test_user", 2).await;
+
+    for (first_id, second_id) in [(newer_id, older_id), (older_id, newer_id)] {
+        sqlx::query("UPDATE user_channels SET last_message_read = NULL WHERE user_id = $1 AND channel_id = $2")
+            .bind(user_id)
+            .bind(channel_id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let mut tx = ctx.pool.begin().await.unwrap();
+        db::messages::update_last_message_read(&mut tx, channel_id, user_id, first_id)
+            .await
+            .unwrap();
+        db::messages::update_last_message_read(&mut tx, channel_id, user_id, second_id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(read_marker(&ctx.pool, channel_id, user_id).await, newer_id);
+    }
+}
+
+#[tokio::test]
+async fn test_update_last_message_read_by_name_is_monotonic() {
+    let ctx = TestContext::new("sana_test_read_marker_by_name_monotonic").await;
+    let (user_id, channel_id, older_id) = setup_user_channel_and_message(&ctx.pool).await;
+    let newer_id = insert_message_with_seq(&ctx.pool, user_id, channel_id, "test_user", 2).await;
+
+    for (first_id, second_id) in [(newer_id, older_id), (older_id, newer_id)] {
+        sqlx::query("UPDATE user_channels SET last_message_read = NULL WHERE user_id = $1 AND channel_id = $2")
+            .bind(user_id)
+            .bind(channel_id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let mut tx = ctx.pool.begin().await.unwrap();
+        db::messages::update_last_message_read_by_name(&mut tx, "test_channel", user_id, first_id)
+            .await
+            .unwrap();
+        db::messages::update_last_message_read_by_name(&mut tx, "test_channel", user_id, second_id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(read_marker(&ctx.pool, channel_id, user_id).await, newer_id);
+    }
+}
+
+#[tokio::test]
+async fn test_read_marker_unknown_message_remains_an_error() {
+    let ctx = TestContext::new("sana_test_read_marker_unknown").await;
+    let (user_id, channel_id, _) = setup_user_channel_and_message(&ctx.pool).await;
+    let unknown_id = Uuid::new_v4();
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let by_id = db::messages::update_last_message_read(&mut tx, channel_id, user_id, unknown_id).await;
+    assert!(by_id.is_err(), "unknown message ID must not become a no-op");
+    tx.rollback().await.unwrap();
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let by_name = db::messages::update_last_message_read_by_name(&mut tx, "test_channel", user_id, unknown_id).await;
+    assert!(by_name.is_err(), "unknown message ID must not become a no-op");
+    tx.rollback().await.unwrap();
+}
+
 async fn setup_user_channel_and_message(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     let user = create_test_user(pool, "test_user").await;
     let channel = create_test_channel(pool, "test_channel").await;
@@ -132,4 +201,41 @@ async fn setup_user_channel_and_message(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     tx.commit().await.unwrap();
     
     (user.id, channel.id, msg.id)
+}
+
+async fn insert_message_with_seq(
+    pool: &PgPool,
+    user_id: Uuid,
+    channel_id: Uuid,
+    username: &str,
+    seq: u64,
+) -> Uuid {
+    let message = ChatMessage {
+        id: Uuid::new_v4(),
+        channel_id,
+        user_id,
+        user: username.to_string(),
+        timestamp: Utc::now(),
+        message: format!("message {}", seq),
+        seq: Some(seq),
+        msg_type: MessageType::Chat,
+        attachments: Vec::new(),
+    };
+    let id = message.id;
+    let mut tx = pool.begin().await.unwrap();
+    db::messages::insert_message(&mut tx, seq, &message).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn read_marker(pool: &PgPool, channel_id: Uuid, user_id: Uuid) -> Uuid {
+    let (last_read,): (Uuid,) = sqlx::query_as(
+        "SELECT last_message_read FROM user_channels WHERE user_id = $1 AND channel_id = $2",
+    )
+    .bind(user_id)
+    .bind(channel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    last_read
 }

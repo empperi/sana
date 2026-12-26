@@ -15,6 +15,14 @@ impl Reducible for ChatState {
     fn reduce(self: Rc<Self>, action: Self::Action) -> Rc<Self> {
         let mut new_state = (*self).clone();
         match action {
+            ChatAction::Logout => {
+                new_state.logout();
+            }
+            ChatAction::IfGeneration { generation, action } => {
+                if new_state.generation == generation {
+                    return reducer(Rc::new(new_state), *action);
+                }
+            }
             ChatAction::HandleMessage { channel, entry } => {
                 new_state.handle_message(channel, entry);
             }
@@ -46,10 +54,16 @@ impl Reducible for ChatState {
                 new_state.add_pending_message(channel, msg);
             }
             ChatAction::AddSubscribedChannel(channel) => {
+                new_state.failed_subscriptions.remove(&channel);
                 new_state.subscribed_channels.insert(channel);
+            }
+            ChatAction::SubscriptionFailed { channel, message } => {
+                new_state.subscribed_channels.remove(&channel);
+                new_state.failed_subscriptions.insert(channel, message);
             }
             ChatAction::ClearSubscriptions => {
                 new_state.subscribed_channels.clear();
+                new_state.failed_subscriptions.clear();
             }
             ChatAction::AddPendingAttachment(attachment) => {
                 new_state.add_pending_attachment(attachment);

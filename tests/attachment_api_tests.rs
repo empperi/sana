@@ -129,6 +129,82 @@ async fn test_download_attachment_api() {
 }
 
 #[tokio::test]
+async fn test_download_attachment_api_safe_headers_for_special_filenames() {
+    let ctx = TestContext::new("api_download_special_headers").await;
+    let (app, key, config) = setup_app(&ctx, None).await;
+    let user = common::create_test_user(&ctx.pool, "special_header_user").await;
+    let auth = get_auth_header(&ctx.pool, user.id, key).await;
+
+    let boundary = "---------------------------special-headers";
+    let body = format!(
+        "--{boundary}\r\n\
+        Content-Disposition: form-data; name=\"file\"; filename=\"résumé.pdf\"\r\n\
+        Content-Type: application/pdf\r\n\
+        \r\n\
+        hello\r\n\
+        --{boundary}--\r\n"
+    );
+    let upload_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/attachments")
+                .header("Cookie", auth.clone())
+                .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_response.status(), StatusCode::OK);
+    let upload_body = axum::body::to_bytes(upload_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let uploaded: sana::messages::AttachmentMeta = serde_json::from_slice(&upload_body).unwrap();
+
+    // Raw CR/LF cannot appear in a multipart header, so seed this download case directly.
+    let delimiter_filename = "bad\"\r\ninjected.pdf";
+    let stored_filename = format!("{}.txt", Uuid::new_v4());
+    let file_path = std::path::PathBuf::from(&config.attachment_storage_dir).join(&stored_filename);
+    std::fs::write(&file_path, "delimiter data").unwrap();
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let delimiter_meta = db::attachments::insert_attachment(
+        &mut tx,
+        delimiter_filename,
+        &stored_filename,
+        14,
+        "text/plain",
+        user.id,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    for (attachment_id, expected_encoding) in [(uploaded.id, "%C3%A9"), (delimiter_meta.id, "%22")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/attachments/{attachment_id}"))
+                    .header("Cookie", auth.clone())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let disposition = response.headers().get("Content-Disposition").unwrap();
+        let rendered = disposition.to_str().unwrap();
+        assert!(axum::http::HeaderValue::from_str(rendered).is_ok());
+        assert!(rendered.is_ascii());
+        assert!(!rendered.contains('\r'));
+        assert!(!rendered.contains('\n'));
+        assert!(rendered.contains(expected_encoding));
+    }
+}
+
+#[tokio::test]
 async fn test_upload_unauthorized() {
     let ctx = TestContext::new("api_upload_unauth").await;
     let (app, _, _) = setup_app(&ctx, None).await;
@@ -346,7 +422,10 @@ async fn test_download_linked_attachment_channel_membership() {
         attachments: vec![],
     };
     db::messages::insert_message(&mut tx, 1, &msg).await.unwrap();
-    db::attachments::link_attachments_to_message(&mut tx, &[meta.id], msg_id, member_user.id).await.unwrap();
+    let rejected = db::attachments::link_attachments_to_message(&mut tx, &[meta.id], msg_id, member_user.id)
+        .await
+        .unwrap();
+    assert!(rejected.is_empty());
     tx.commit().await.unwrap();
 
     // Member gets 200 OK
@@ -374,4 +453,32 @@ async fn test_download_linked_attachment_channel_membership() {
         .await
         .unwrap();
     assert_eq!(non_member_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn test_attachment_lookup_database_error_is_propagated() {
+    let error = sqlx::Error::Protocol("lookup failed".to_string());
+    let result = sana::logic::ws_logic::attachment_lookup_result(Err(error));
+    assert!(matches!(
+        result,
+        Err(sana::logic::ws_logic::WsError::DatabaseError(_))
+    ));
+}
+
+#[test]
+fn test_attachment_lookup_missing_or_foreign_id_is_skipped() {
+    let result = sana::logic::ws_logic::attachment_lookup_result(Ok(None)).unwrap();
+    assert!(result.is_none());
+}
+
+#[test]
+fn test_attachment_lookup_returns_available_metadata() {
+    let meta = sana::messages::AttachmentMeta {
+        id: Uuid::new_v4(),
+        original_filename: "available.txt".to_string(),
+        file_size: 10,
+        mime_type: "text/plain".to_string(),
+    };
+    let result = sana::logic::ws_logic::attachment_lookup_result(Ok(Some(meta.clone()))).unwrap();
+    assert_eq!(result, Some(meta));
 }

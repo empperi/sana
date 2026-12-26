@@ -16,6 +16,9 @@
 - **Tests:** `tests/nats_consumer_tests.rs`, `tests/archiver_tests.rs`, `tests/ws_logic_tests.rs` show the
   existing patterns (they use the real NATS/Postgres from docker-compose). Pure decision logic should be
   extracted into functions testable without infrastructure.
+- **Review finding F (documentation only):** NATS persistence is provided by `nats-data` with `-sd /data`.
+  Remaining work: recovery when the app refuses a stream that is behind the database. This review follow-up does
+  not change Docker configuration.
 
 ---
 

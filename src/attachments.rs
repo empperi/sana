@@ -22,6 +22,51 @@ struct AttachmentError {
     error: String,
 }
 
+/// Builds a safe Content-Disposition value with ASCII and RFC 5987 forms.
+pub fn format_content_disposition(original_filename: &str) -> String {
+    let normalized_filename = if original_filename.is_empty() {
+        "unknown"
+    } else {
+        original_filename
+    };
+    let fallback = ascii_fallback(normalized_filename);
+    if original_filename == fallback.as_str() {
+        return format!("attachment; filename=\"{}\"", fallback);
+    }
+    let encoded = rfc5987_encode(normalized_filename);
+    format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", fallback, encoded)
+}
+
+fn ascii_fallback(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if fallback.is_empty() {
+        "unknown".to_string()
+    } else {
+        fallback
+    }
+}
+
+fn rfc5987_encode(filename: &str) -> String {
+    let mut encoded = String::with_capacity(filename.len());
+    for byte in filename.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    encoded
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
@@ -84,7 +129,7 @@ async fn download_attachment(
         AppError::Internal("Failed to read file".to_string())
     })?;
 
-    let content_disposition = format!("attachment; filename=\"{}\"", meta.original_filename);
+    let content_disposition = format_content_disposition(&meta.original_filename);
 
     Ok((
         [

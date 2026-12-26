@@ -2,8 +2,6 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 use uuid::Uuid;
 use chrono::{Utc, DateTime};
-use std::rc::Rc;
-use std::cell::RefCell;
 use gloo_net::http::Request;
 use web_sys::RequestCredentials;
 
@@ -12,8 +10,8 @@ use frontend::components::chat_window::ChatWindow;
 use frontend::components::auth::{Login, Register};
 use frontend::components::join_channel_modal::JoinChannelModal;
 use frontend::components::image_lightbox::ImageLightbox;
-use frontend::services::websocket::{WebSocketService, StompClient};
-use frontend::types::{ChatMessage, ChannelEntry, MessageType};
+use frontend::services::websocket::{StompClient, SendError};
+use frontend::types::{ChannelEntry, MessageType};
 use frontend::logic::{self, ChatState, ChatAction};
 use frontend::stomp;
 use frontend::Route;
@@ -46,8 +44,10 @@ async fn fetch_historical_messages(
 
 #[function_component(ChatApp)]
 pub fn chat_app() -> Html {
-    let auth_check_done = use_auth_check();
+    let auth_check = use_auth_check();
+    let auth_check_done = auth_check.done;
     let ctx = use_context::<ChatStateContext>().expect("ChatStateContext not found");
+    let generation_dispatch = logic::dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
 
     let is_join_modal_open = use_state(|| false);
     let is_modal_create_mode = use_state(|| false);
@@ -58,7 +58,7 @@ pub fn chat_app() -> Html {
     use_channels(auth_check_done);
 
     let on_switch_channel = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let is_mobile_sidebar_open = is_mobile_sidebar_open.clone();
         Callback::from(move |channel: String| {
             dispatch.emit(ChatAction::SelectChannel(channel));
@@ -67,7 +67,7 @@ pub fn chat_app() -> Html {
     };
 
     let on_create_channel = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let ws_service = ws_service.clone();
         let on_switch_channel = on_switch_channel.clone();
         let is_join_modal_open = is_join_modal_open.clone();
@@ -92,11 +92,12 @@ pub fn chat_app() -> Html {
     };
 
     let on_send_message = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let state = ctx.state.clone();
         let ws_service = ws_service.clone();
         Callback::from(move |text: String| {
-            handle_send_message(text, &state, &dispatch, &ws_service);
+            let service = ws_service.borrow();
+            logic::handle_send_message(text, &state, &dispatch, service.as_deref())
         })
     };
 
@@ -104,7 +105,12 @@ pub fn chat_app() -> Html {
         let ws_service = ws_service.clone();
         Callback::from(move |(channel, message_id): (String, Uuid)| {
             if let Some(service) = &*ws_service.borrow() {
-                service.send(stomp::create_read_marker_frame(&channel, &message_id.to_string()));
+                let frame = stomp::create_read_marker_frame(&channel, &message_id.to_string());
+                if let Err(error) = service.try_send(frame) {
+                    web_sys::console::error_1(
+                        &format!("Failed to send read marker: {}", error.message).into(),
+                    );
+                }
             }
         })
     };
@@ -124,7 +130,7 @@ pub fn chat_app() -> Html {
     };
 
     let on_join_channel = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let ws_service = ws_service.clone();
         let is_join_modal_open = is_join_modal_open.clone();
         let on_switch_channel = on_switch_channel.clone();
@@ -164,7 +170,7 @@ pub fn chat_app() -> Html {
 
     let on_load_history = {
         let state = ctx.state.clone();
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         Callback::from(move |(channel_name, before): (String, Option<DateTime<Utc>>)| {
             let state = state.clone();
             let dispatch = dispatch.clone();
@@ -186,7 +192,9 @@ pub fn chat_app() -> Html {
                             }).collect();
                             dispatch.emit(ChatAction::PrependHistory { channel: channel_name, history: entries });
                         }
-                        Err(e) => gloo_console::error!(format!("Failed to load history: {}", e)),
+                        Err(e) => {
+                            gloo_console::error!(format!("Failed to load history: {}", e));
+                        }
                     }
                 });
             }
@@ -194,7 +202,24 @@ pub fn chat_app() -> Html {
     };
 
     if !auth_check_done {
-        return html! { <div>{ "Loading..." }</div> };
+        return html! {
+            <div class="auth-check-status" data-testid="auth-check-status">
+                if let Some(error) = auth_check.error.clone() {
+                    <p data-testid="auth-check-error">{ error }</p>
+                    <button
+                        data-testid="auth-retry"
+                        onclick={Callback::from({
+                            let retry = auth_check.retry.clone();
+                            move |_| retry.emit(())
+                        })}
+                    >
+                        { "Retry" }
+                    </button>
+                } else {
+                    <div>{ "Loading..." }</div>
+                }
+            </div>
+        };
     }
 
     render_app(
@@ -215,55 +240,12 @@ pub fn chat_app() -> Html {
     )
 }
 
-fn handle_send_message(
-    text: String, 
-    state: &ChatState, 
-    dispatch: &Callback<ChatAction>,
-    ws_service: &Rc<RefCell<Option<Rc<WebSocketService>>>>
-) {
-    let message_id = Uuid::new_v4();
-    let channel_name = state.current_channel.clone();
-    
-    let channel_id = state.channel_id_map.get(&channel_name).cloned().unwrap_or_else(Uuid::nil);
-
-    let pending_msg = ChatMessage {
-        id: message_id,
-        channel_id,
-        user_id: state.user_id,
-        user: state.username.clone(),
-        timestamp: Utc::now(),
-        message: text.clone(),
-        pending: true,
-        seq: None,
-        msg_type: MessageType::Chat,
-        attachments: state.pending_attachments.clone(),
-    };
-
-    let payload_str = if state.pending_attachments.is_empty() {
-        text.clone()
-    } else {
-        let attachment_ids: Vec<Uuid> = state.pending_attachments.iter().map(|a| a.id).collect();
-        serde_json::json!({
-            "message": text,
-            "attachment_ids": attachment_ids
-        }).to_string()
-    };
-
-    dispatch.emit(ChatAction::AddPendingMessage { channel: channel_name.clone(), msg: pending_msg });
-    dispatch.emit(ChatAction::ClearPendingAttachments);
-
-    if let Some(service) = &*ws_service.borrow() {
-        let service: &Rc<WebSocketService> = service;
-        service.send(stomp::create_send_frame(&channel_name, &message_id.to_string(), &payload_str));
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_app(
     chat_state: &ChatState,
     on_switch_channel: Callback<String>,
     on_create_channel: Callback<String>,
-    on_send_message: Callback<String>,
+    on_send_message: Callback<String, Result<(), SendError>>,
     on_mark_read: Callback<(String, Uuid)>,
     on_open_join_modal: Callback<bool>,
     is_join_modal_open: bool,
@@ -296,6 +278,7 @@ fn render_app(
                 channels={chat_state.channels.clone()} 
                 current_channel={chat_state.current_channel.clone()}
                 unread_channels={chat_state.unread_channels.clone()}
+                failed_subscriptions={chat_state.failed_subscriptions.clone()}
                 connection_status={chat_state.connection_status}
                 on_switch_channel={on_switch_channel}
                 on_open_join_modal={on_open_join_modal}

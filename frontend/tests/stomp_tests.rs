@@ -37,3 +37,81 @@ fn test_parse_message_with_spaces() {
         seq: Some(100)
     }));
 }
+
+#[test]
+fn test_destination_format_and_parse_edge_cases() {
+    for channel in ["team:alpha", "My Channel", "café", "a:b:c"] {
+        let destination = format!("/topic/{channel}");
+        assert!(create_subscribe_frame(channel, None, None)
+            .contains(&format!("destination:{destination}\n")));
+        assert!(create_send_frame(channel, "message-id", "hello")
+            .contains(&format!("destination:{destination}\n")));
+        assert!(create_read_marker_frame(channel, "message-id")
+            .contains(&format!("destination:{destination}\n")));
+
+        let frame = format!("MESSAGE\ndestination:{destination}\n\nbody\0");
+        assert_eq!(
+            parse_frame(&frame),
+            Some(StompFrame::Message {
+                destination,
+                body: "body".to_string(),
+                seq: None,
+            })
+        );
+    }
+}
+
+#[test]
+fn test_parse_error_with_headers() {
+    let frame = "ERROR\nmessage:Subscription failed\ndestination:/topic/general\nreceipt-id:sub-1\n\n\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "Subscription failed".to_string(),
+        destination: Some("/topic/general".to_string()),
+        receipt_id: Some("sub-1".to_string()),
+        permanent: false
+    }));
+}
+
+#[test]
+fn test_parse_error_without_optional_headers() {
+    let frame = "ERROR\nmessage:Connection lost\n\n\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "Connection lost".to_string(),
+        destination: None,
+        receipt_id: None,
+        permanent: false
+    }));
+}
+
+#[test]
+fn test_parse_permanent_error() {
+    let frame = "ERROR\nmessage:User is not a member\ndestination:/topic/general\npermanent:true\n\n\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "User is not a member".to_string(),
+        destination: Some("/topic/general".to_string()),
+        receipt_id: None,
+        permanent: true
+    }));
+}
+
+#[test]
+fn test_parse_error_crlf_body_and_empty_optional_headers() {
+    let frame = "ERROR\r\ndestination:/topic/general\r\nreceipt-id:\r\n\r\nSubscription failed\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "Subscription failed".to_string(),
+        destination: Some("/topic/general".to_string()),
+        receipt_id: None,
+        permanent: false
+    }));
+}
+
+#[test]
+fn test_parse_error_empty_message_uses_body() {
+    let frame = "ERROR\nmessage:\n\nfirst line\nsecond line\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "first line\nsecond line".to_string(),
+        destination: None,
+        receipt_id: None,
+        permanent: false
+    }));
+}

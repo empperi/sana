@@ -2,15 +2,41 @@ use futures::StreamExt;
 use crate::state::AppState;
 
 pub async fn start_nats_subscriber(state: AppState) {
+    start_nats_subscriber_with_stream(
+        state,
+        crate::logic::stream::DEFAULT_STREAM_NAME.to_string(),
+        "topic".to_string(),
+    )
+    .await;
+}
+
+pub async fn start_nats_subscriber_with_stream(
+    state: AppState,
+    stream_name: String,
+    subject_prefix: String,
+) {
     tokio::spawn(async move {
         loop {
             let jetstream = state.jetstream.clone();
             
             // 1. Get stream
-            let stream = match jetstream.get_stream("SANA").await {
+            let stream = match jetstream.get_stream(&stream_name).await {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::error!("NATS Subscriber: Failed to get stream: {}. Retrying in 2s...", e);
+                    tracing::error!(
+                        "NATS Subscriber: Failed to get stream: {}. Attempting recovery",
+                        e
+                    );
+                    if let Err(recovery_error) = crate::logic::stream::ensure_stream_with_subjects(
+                        &jetstream,
+                        &state.db_pool,
+                        &stream_name,
+                        vec![format!("{subject_prefix}.>")],
+                    )
+                    .await
+                    {
+                        tracing::error!("NATS Subscriber: Stream recovery failed: {recovery_error}");
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     continue;
                 }
@@ -44,7 +70,7 @@ pub async fn start_nats_subscriber(state: AppState) {
             // 4. Process messages
             while let Some(msg_result) = messages.next().await {
                 match msg_result {
-                    Ok(message) => handle_nats_message(message, &state).await,
+                    Ok(message) => handle_nats_message(message, &state, &subject_prefix).await,
                     Err(e) => {
                         tracing::error!("NATS Subscriber: Message error: {}. Re-subscribing...", e);
                         break; // Break from while, will retry outer loop
@@ -57,9 +83,18 @@ pub async fn start_nats_subscriber(state: AppState) {
     });
 }
 
-async fn handle_nats_message(message: async_nats::jetstream::message::Message, state: &AppState) {
+async fn handle_nats_message(
+    message: async_nats::jetstream::message::Message,
+    state: &AppState,
+    subject_prefix: &str,
+) {
     let subject = message.subject.to_string();
-    let Some(encoded_channel_name) = subject.strip_prefix("topic.") else { return; };
+    let Some(encoded_channel_name) = subject
+        .strip_prefix(subject_prefix)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return;
+    };
 
     let channel_name = match crate::nats_util::decode(encoded_channel_name) {
         Some(name) => name,

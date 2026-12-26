@@ -61,7 +61,10 @@ async fn test_link_attachments_to_message() {
 
     // 3. Link them
     let mut tx = ctx.pool.begin().await.unwrap();
-    attachments::link_attachments_to_message(&mut tx, &[a1.id, a2.id], msg.id, user.id).await.unwrap();
+    let rejected = attachments::link_attachments_to_message(&mut tx, &[a1.id, a2.id], msg.id, user.id)
+        .await
+        .unwrap();
+    assert!(rejected.is_empty());
     tx.commit().await.unwrap();
 
     // 4. Verify linking
@@ -104,7 +107,10 @@ async fn test_link_attachments_security() {
 
     // Link attempt by user2 for user1's attachment
     let mut tx = ctx.pool.begin().await.unwrap();
-    attachments::link_attachments_to_message(&mut tx, &[a1.id], msg2.id, user2.id).await.unwrap();
+    let rejected = attachments::link_attachments_to_message(&mut tx, &[a1.id], msg2.id, user2.id)
+        .await
+        .unwrap();
+    assert_eq!(rejected, vec![a1.id]);
     tx.commit().await.unwrap();
 
     // Verify it was NOT linked
@@ -140,7 +146,10 @@ async fn test_get_messages_populates_attachments() {
     };
     let mut tx = ctx.pool.begin().await.unwrap();
     messages::insert_message(&mut tx, 1, &msg).await.unwrap();
-    attachments::link_attachments_to_message(&mut tx, &[a1.id], msg.id, user.id).await.unwrap();
+    let rejected = attachments::link_attachments_to_message(&mut tx, &[a1.id], msg.id, user.id)
+        .await
+        .unwrap();
+    assert!(rejected.is_empty());
     tx.commit().await.unwrap();
 
     // 3. Fetch messages and verify attachments
@@ -152,4 +161,190 @@ async fn test_get_messages_populates_attachments() {
     assert_eq!(msgs[0].attachments.len(), 1);
     assert_eq!(msgs[0].attachments[0].id, a1.id);
     assert_eq!(msgs[0].attachments[0].original_filename, "f1.txt");
+}
+
+#[tokio::test]
+async fn test_same_message_retry_is_idempotent() {
+    let (ctx, user, attachment, first, _) = setup_link_case("test_attachment_retry").await;
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let rejected = attachments::link_attachments_to_message(
+        &mut tx,
+        &[attachment.id],
+        first.id,
+        user.id,
+    )
+    .await
+    .unwrap();
+    assert!(rejected.is_empty());
+    tx.commit().await.unwrap();
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let rejected = attachments::link_attachments_to_message(
+        &mut tx,
+        &[attachment.id],
+        first.id,
+        user.id,
+    )
+    .await
+    .unwrap();
+    let selected = attachments::get_attachment_by_id_and_uploader(
+        &mut tx,
+        attachment.id,
+        user.id,
+        first.id,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(rejected.is_empty());
+    assert_eq!(selected, Some(attachment));
+}
+
+#[tokio::test]
+async fn test_attachment_linked_to_other_message_is_not_selected_or_reassigned() {
+    let (ctx, user, attachment, first, second) = setup_link_case("test_attachment_reuse").await;
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let rejected = attachments::link_attachments_to_message(
+        &mut tx,
+        &[attachment.id],
+        first.id,
+        user.id,
+    )
+    .await
+    .unwrap();
+    assert!(rejected.is_empty());
+    tx.commit().await.unwrap();
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let rejected = attachments::link_attachments_to_message(
+        &mut tx,
+        &[attachment.id],
+        second.id,
+        user.id,
+    )
+    .await
+    .unwrap();
+    let selected = attachments::get_attachment_by_id_and_uploader(
+        &mut tx,
+        attachment.id,
+        user.id,
+        second.id,
+    )
+    .await
+    .unwrap();
+    let first_linked = attachments::get_attachments_by_message_id(&mut tx, first.id)
+        .await
+        .unwrap();
+    let second_linked = attachments::get_attachments_by_message_id(&mut tx, second.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(rejected, vec![attachment.id]);
+    assert_eq!(selected, None);
+    assert_eq!(first_linked, vec![attachment]);
+    assert!(second_linked.is_empty());
+}
+
+#[tokio::test]
+async fn test_concurrent_linking_claims_attachment_once() {
+    let (ctx, user, attachment, first, second) = setup_link_case("test_attachment_concurrent").await;
+    let attachment_id = attachment.id;
+    let user_id = user.id;
+    let first_id = first.id;
+    let second_id = second.id;
+    let first_pool = ctx.pool.clone();
+    let second_pool = ctx.pool.clone();
+
+    let first_link = async move {
+        let mut tx = first_pool.begin().await.unwrap();
+        let rejected = attachments::link_attachments_to_message(
+            &mut tx,
+            &[attachment_id],
+            first_id,
+            user_id,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        rejected
+    };
+    let second_link = async move {
+        let mut tx = second_pool.begin().await.unwrap();
+        let rejected = attachments::link_attachments_to_message(
+            &mut tx,
+            &[attachment_id],
+            second_id,
+            user_id,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        rejected
+    };
+
+    let (first_rejected, second_rejected) = tokio::join!(first_link, second_link);
+    assert!(first_rejected.is_empty() ^ second_rejected.is_empty());
+    let rejected = if first_rejected.is_empty() {
+        second_rejected
+    } else {
+        first_rejected
+    };
+    assert_eq!(rejected, vec![attachment_id]);
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let first_linked = attachments::get_attachments_by_message_id(&mut tx, first_id)
+        .await
+        .unwrap();
+    let second_linked = attachments::get_attachments_by_message_id(&mut tx, second_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(first_linked.len() + second_linked.len(), 1);
+}
+
+async fn setup_link_case(
+    db_name: &str,
+) -> (
+    TestContext,
+    sana::db::users::User,
+    sana::messages::AttachmentMeta,
+    ChatMessage,
+    ChatMessage,
+) {
+    let ctx = TestContext::new(db_name).await;
+    let user = create_test_user(&ctx.pool, "link_sender").await;
+    let channel = create_test_channel(&ctx.pool, "link-channel").await;
+    let first = test_message(Uuid::new_v4(), channel.id, user.id, &user.username);
+    let second = test_message(Uuid::new_v4(), channel.id, user.id, &user.username);
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let attachment = attachments::insert_attachment(
+        &mut tx,
+        "link.txt",
+        "stored-link.txt",
+        10,
+        "text/plain",
+        user.id,
+    )
+    .await
+    .unwrap();
+    messages::insert_message(&mut tx, 1, &first).await.unwrap();
+    messages::insert_message(&mut tx, 2, &second).await.unwrap();
+    tx.commit().await.unwrap();
+    (ctx, user, attachment, first, second)
+}
+
+fn test_message(id: Uuid, channel_id: Uuid, user_id: Uuid, username: &str) -> ChatMessage {
+    ChatMessage {
+        id,
+        channel_id,
+        user_id,
+        user: username.to_string(),
+        timestamp: Utc::now(),
+        message: "test".to_string(),
+        seq: None,
+        msg_type: MessageType::Chat,
+        attachments: Vec::new(),
+    }
 }
