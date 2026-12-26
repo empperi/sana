@@ -495,6 +495,24 @@ fn test_handle_send_message_persistent_failure_preserves_frame_and_state() {
 }
 
 #[test]
+fn test_logout_method_resets_state_and_advances_generation() {
+    let mut state = ChatState::new();
+    state.username = "Alice".to_string();
+    state.user_id = Uuid::new_v4();
+    state.pending_attachments.push(test_attachment());
+    state.messages.insert("General".to_string(), Vec::new());
+    let generation = state.generation;
+
+    state.logout();
+
+    assert_eq!(state.generation, generation + 1);
+    assert_eq!(state.username, "");
+    assert!(state.user_id.is_nil());
+    assert!(state.pending_attachments.is_empty());
+    assert!(state.messages.is_empty());
+}
+
+#[test]
 fn test_handle_send_message_success_adds_pending_message_and_clears_attachments() {
     let mut state = ChatState::new();
     let attachment = test_attachment();

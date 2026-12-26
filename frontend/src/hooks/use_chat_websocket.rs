@@ -7,6 +7,7 @@ use crate::services::websocket::{WebSocketService, ConnectionStatus, StompClient
 use crate::types::ChannelEntry;
 use crate::stomp;
 use crate::state::{ChatStateContext, ChatAction};
+use crate::logic::dispatch_for_generation;
 
 #[hook]
 pub fn use_chat_websocket(
@@ -16,7 +17,7 @@ pub fn use_chat_websocket(
     let ws_service = use_mut_ref(|| None::<Rc<WebSocketService>>);
 
     {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
         let ws_service_ref = ws_service.clone();
 
         use_effect_with(auth_check_done, move |&done| {
@@ -45,6 +46,21 @@ pub fn use_chat_websocket(
                     service.stop();
                 }
             }
+        });
+    }
+
+    {
+        let previous_generation = use_mut_ref(|| ctx.state.generation);
+        let ws_service_ref = ws_service.clone();
+        let generation = ctx.state.generation;
+        use_effect_with(generation, move |&generation| {
+            if *previous_generation.borrow() != generation {
+                if let Some(service) = ws_service_ref.borrow_mut().take() {
+                    service.stop();
+                }
+                *previous_generation.borrow_mut() = generation;
+            }
+            || {}
         });
     }
 

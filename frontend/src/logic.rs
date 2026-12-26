@@ -125,10 +125,16 @@ pub struct ChatState {
     pub pending_attachments: Vec<AttachmentMeta>,
     pub attachment_error: Option<String>,
     pub lightbox_image: Option<LightboxImage>,
+    pub generation: u64,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum ChatAction {
+    Logout,
+    IfGeneration {
+        generation: u64,
+        action: Box<ChatAction>,
+    },
     HandleMessage { channel: String, entry: ChannelEntry },
     PrependHistory { channel: String, history: Vec<ChannelEntry> },
     HandleSystemMessage(String),
@@ -175,7 +181,14 @@ impl ChatState {
             pending_attachments: Vec::new(),
             attachment_error: None,
             lightbox_image: None,
+            generation: 0,
         }
+    }
+
+    pub fn logout(&mut self) {
+        let generation = self.generation + 1;
+        *self = Self::new();
+        self.generation = generation;
     }
 
     pub fn open_lightbox(&mut self, url: String, alt: String) {
@@ -467,4 +480,16 @@ pub fn handle_send_message<C: StompClient>(
     });
     dispatch.emit(ChatAction::ClearPendingAttachments);
     Ok(())
+}
+
+pub fn dispatch_for_generation(
+    dispatch: Callback<ChatAction>,
+    generation: u64,
+) -> Callback<ChatAction> {
+    Callback::from(move |action| {
+        dispatch.emit(ChatAction::IfGeneration {
+            generation,
+            action: Box::new(action),
+        });
+    })
 }

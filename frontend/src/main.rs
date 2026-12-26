@@ -46,6 +46,7 @@ async fn fetch_historical_messages(
 pub fn chat_app() -> Html {
     let auth_check_done = use_auth_check();
     let ctx = use_context::<ChatStateContext>().expect("ChatStateContext not found");
+    let generation_dispatch = logic::dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
 
     let is_join_modal_open = use_state(|| false);
     let is_modal_create_mode = use_state(|| false);
@@ -56,7 +57,7 @@ pub fn chat_app() -> Html {
     use_channels(auth_check_done);
 
     let on_switch_channel = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let is_mobile_sidebar_open = is_mobile_sidebar_open.clone();
         Callback::from(move |channel: String| {
             dispatch.emit(ChatAction::SelectChannel(channel));
@@ -65,7 +66,7 @@ pub fn chat_app() -> Html {
     };
 
     let on_create_channel = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let ws_service = ws_service.clone();
         let on_switch_channel = on_switch_channel.clone();
         let is_join_modal_open = is_join_modal_open.clone();
@@ -90,7 +91,7 @@ pub fn chat_app() -> Html {
     };
 
     let on_send_message = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let state = ctx.state.clone();
         let ws_service = ws_service.clone();
         Callback::from(move |text: String| {
@@ -128,7 +129,7 @@ pub fn chat_app() -> Html {
     };
 
     let on_join_channel = {
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         let ws_service = ws_service.clone();
         let is_join_modal_open = is_join_modal_open.clone();
         let on_switch_channel = on_switch_channel.clone();
@@ -168,7 +169,7 @@ pub fn chat_app() -> Html {
 
     let on_load_history = {
         let state = ctx.state.clone();
-        let dispatch = ctx.dispatch.clone();
+        let dispatch = generation_dispatch.clone();
         Callback::from(move |(channel_name, before): (String, Option<DateTime<Utc>>)| {
             let state = state.clone();
             let dispatch = dispatch.clone();

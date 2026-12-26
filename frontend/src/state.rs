@@ -15,6 +15,14 @@ impl Reducible for ChatState {
     fn reduce(self: Rc<Self>, action: Self::Action) -> Rc<Self> {
         let mut new_state = (*self).clone();
         match action {
+            ChatAction::Logout => {
+                new_state.logout();
+            }
+            ChatAction::IfGeneration { generation, action } => {
+                if new_state.generation == generation {
+                    return reducer(Rc::new(new_state), *action);
+                }
+            }
             ChatAction::HandleMessage { channel, entry } => {
                 new_state.handle_message(channel, entry);
             }
