@@ -31,6 +31,8 @@ services:
       - COOKIE_KEY=${COOKIE_KEY}
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:8080}
       - ATTACHMENT_STORAGE_DIR=/app/data/attachments
+      - STREAM_MAX_AGE_HOURS=${STREAM_MAX_AGE_HOURS:-720}
+      - STREAM_MAX_BYTES=${STREAM_MAX_BYTES:-8589934592}
     volumes:
       - attachment-data:/app/data/attachments
 
