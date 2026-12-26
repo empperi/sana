@@ -144,36 +144,36 @@ Any retry for those paths requires separate approval.
 
 ### Phase 3 leftovers (approved follow-up)
 
-- [ ] **TDD: retry archiver initialization.** Update `start_with_durable_and_stream` in `src/logic/archiver.rs`
+- [x] **TDD: retry archiver initialization.** Update `start_with_durable_and_stream` in `src/logic/archiver.rs`
   so stream initialization and `deliver_policy` determination are retried instead of returning when initialization
   fails. Preserve the durable consumer and existing delivery policy behavior.
-- [ ] **TDD: isolate archiver test streams and improve setup errors.** Tests must never use the real `SANA` stream;
-  use unique stream names and delete them afterwards. When the app refuses a stream because the database is
-  unavailable, the error must explain how to fix it.
+- [x] **TDD: isolate archiver test streams and improve setup errors.** Tests must never use the real `SANA` stream;
+  use unique stream names and delete them afterwards. When the app refuses a stream because the stream is
+  behind the database, the error must explain how to fix it.
 
 ## Phase 4 — Authentication, sessions, and destination round-trip checks
 
-- [ ] **TDD: auth check retry and visible failure.** Update `frontend/src/hooks/use_auth_check.rs` so only `401`
+- [x] **TDD: auth check retry and visible failure.** Update `frontend/src/hooks/use_auth_check.rs` so only `401`
   navigates to login. All other failures replace `Loading...` with a visible error and manual retry button and
   keep retrying with capped backoff; never give up permanently. Cancel the retry timer on unmount. Add focused
   frontend tests for status handling, retry exhaustion/backoff, manual retry, and unmount cancellation.
-- [ ] **TDD: atomic registration and conflict handling.** Add tests first in `tests/api_tests.rs` for lookup
+- [x] **TDD: atomic registration and conflict handling.** Add tests first in `tests/api_tests.rs` for lookup
   `Ok(None)`, `Ok(Some(_))`, and database failure. A lookup failure returns `500 Internal Server Error` and does
   not create a user. Create the user, general-channel membership, and session in ONE transaction, using
   `db_sessions::create_session` before commit. Map SQLSTATE `23505` on username to `409 Conflict`. Test two truly
   simultaneous registrations with the same name. Note the ownership in
   `conductor/tracks/correctness_quick_wins_20260713/plan.md`; leave `create_channel` to that track.
-- [ ] **TDD: session and current-user errors.** Change `sessions::validate` (`src/logic/sessions.rs`) to return
+- [x] **TDD: session and current-user errors.** Change `sessions::validate` (`src/logic/sessions.rs`) to return
   `Result<Option<Uuid>, ...>`. Store `expires_at` in the cache and never accept an expired session. Keep the 60 s
   cache limit; after that a database error is `500`, not `401`. A database error must not evict a cache entry.
   Update all callers and tests, including `me()`, `UserSession::from_request_parts`, and `ws_handler`; `/me` may
   return `500` during an outage. Document that logout on another replica can take up to 60 s to propagate. Check
   whether a `validate()` running during logout can put the session back in the cache, and fix that race if present.
-- [ ] **TDD: STOMP destination round trips (tests only unless a failure requires a fix).** Add tests first in
+- [x] **TDD: STOMP destination round trips (tests only unless a failure requires a fix).** Add tests first in
   `tests/stomp_tests.rs`, `tests/ws_logic_tests.rs`, and `frontend/tests/stomp_tests.rs` for accepted names
   containing colons and other non-control edge cases. Verify formatting and parsing across server and frontend.
   Do not duplicate the active correctness track's channel-name validation.
-- [ ] **TDD: retry unknown read markers across replicas.** Implement the retry behavior in this phase. Only when
+- [x] **TDD: retry unknown read markers across replicas.** Implement the retry behavior in this phase. Only when
   the message does not exist yet, use `AckKind::Nak(Some(delay))` and `message.info().delivered`; after 5
   deliveries, log and ack. Use no in-process counter and no sleep in the handler. Older markers, missing channels,
   and non-members are acked at once. Database outages stay unacknowledged as today. Add a regression test with
