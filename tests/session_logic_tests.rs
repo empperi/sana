@@ -141,41 +141,99 @@ async fn test_database_error_preserves_stale_cache_entry() {
 }
 
 #[tokio::test]
-async fn test_validation_and_logout_are_serialized() {
-    let (ctx, state) = setup_app_state("sana_test_validation_logout_race").await;
+async fn test_concurrent_validation_cannot_resurrect_logged_out_session() {
+    let (ctx, state) = setup_app_state("sana_test_validation_logout_stress").await;
     let mut tx = ctx.pool.begin().await.unwrap();
-    let user = users::create_user(&mut tx, "validation_logout_user", "pass").await.unwrap();
+    let user = users::create_user(&mut tx, "validation_logout_stress_user", "pass")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    for round in 0..20 {
+        let session_id = sessions::start_session(&ctx.pool, user.id).await.unwrap();
+        let mut validations = Vec::new();
+        for _ in 0..6 {
+            let validation_state = state.clone();
+            validations.push(tokio::spawn(async move {
+                sessions::validate(&validation_state, session_id).await
+            }));
+        }
+        tokio::task::yield_now().await;
+        let logout_state = state.clone();
+        let logout = tokio::spawn(async move {
+            sessions::end_session(&logout_state, session_id).await
+        });
+
+        for validation in validations {
+            let _ = validation.await.unwrap().unwrap();
+        }
+        logout.await.unwrap().unwrap();
+        assert!(
+            !state.session_cache.contains_key(&session_id),
+            "logged-out session was cached again in round {round}"
+        );
+        assert_eq!(
+            sessions::validate(&state, session_id).await.unwrap(),
+            None,
+            "logged-out session validated in round {round}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_concurrent_validations_do_not_queue_during_database_outage() {
+    let (ctx, state) = setup_app_state("sana_test_validation_outage_concurrency").await;
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let user = users::create_user(&mut tx, "validation_outage_user", "pass")
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let session_id = sessions::start_session(&ctx.pool, user.id).await.unwrap();
-    let lock = state
-        .session_locks
-        .entry(session_id)
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-        .value()
-        .clone();
-    let guard = lock.lock().await;
-    let validation_state = state.clone();
-    let validation = tokio::spawn(async move {
-        sessions::validate(&validation_state, session_id).await
-    });
-    let logout_state = state.clone();
-    let logout = tokio::spawn(async move {
-        sessions::end_session(&logout_state, session_id).await
-    });
+    state.session_cache.insert(
+        session_id,
+        sana::state::SessionCacheEntry {
+            user_id: user.id,
+            cached_at: Utc::now() - Duration::seconds(61),
+            expires_at: Utc::now() + Duration::days(1),
+        },
+    );
+    state.db_pool.close().await;
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(!validation.is_finished(), "validation must wait for the session lock");
-    assert!(!logout.is_finished(), "logout must wait for the session lock");
-    drop(guard);
-    let (validation_result, logout_result) = tokio::join!(validation, logout);
-    validation_result.unwrap().unwrap();
-    logout_result.unwrap().unwrap();
+    let calls = (0..32).map(|_| {
+        let state = state.clone();
+        async move { sessions::validate(&state, session_id).await }
+    });
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        futures::future::join_all(calls),
+    )
+    .await
+    .expect("concurrent validations queued behind a session lock");
+    assert!(results.iter().all(|result| result.is_err()));
+    assert!(state.session_cache.contains_key(&session_id));
+}
 
-    assert!(matches!(
-        sessions::validate(&state, session_id).await,
-        Ok(None)
-    ));
-    assert!(!state.session_cache.contains_key(&session_id));
+#[tokio::test]
+async fn test_end_session_database_error_preserves_cache() {
+    let (ctx, state) = setup_app_state("sana_test_end_session_db_error").await;
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let user = users::create_user(&mut tx, "end_session_db_error_user", "pass")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let session_id = sessions::start_session(&ctx.pool, user.id).await.unwrap();
+    state.session_cache.insert(
+        session_id,
+        sana::state::SessionCacheEntry {
+            user_id: user.id,
+            cached_at: Utc::now(),
+            expires_at: Utc::now() + Duration::days(1),
+        },
+    );
+    state.db_pool.close().await;
+
+    assert!(sessions::end_session(&state, session_id).await.is_err());
+    assert!(state.session_cache.contains_key(&session_id));
 }
 
 async fn setup_app_state(db_name: &str) -> (TestContext, AppState) {

@@ -1,22 +1,12 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 use chrono::{Utc, Duration};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use crate::state::AppState;
 use crate::db::sessions as db_sessions;
 
 pub const SESSION_LIFETIME: Duration = Duration::days(30);
-
-fn session_lock(state: &AppState, session_id: Uuid) -> Arc<Mutex<()>> {
-    state
-        .session_locks
-        .entry(session_id)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .value()
-        .clone()
-}
 
 pub async fn start_session(pool: &PgPool, user_id: Uuid) -> Result<Uuid, sqlx::Error> {
     let expires_at = Utc::now() + SESSION_LIFETIME;
@@ -26,14 +16,12 @@ pub async fn start_session(pool: &PgPool, user_id: Uuid) -> Result<Uuid, sqlx::E
     Ok(session.id)
 }
 
-/// Logout is serialized with validation so validation cannot reinsert a logged-out session.
+/// A logout counter detects validation queries that overlap a committed logout.
 /// Cache entries are replica-local; another replica's logout can take up to 60 seconds to propagate.
 pub async fn validate(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    let lock = session_lock(state, session_id);
-    let _guard = lock.lock().await;
     let now = Utc::now();
 
     if let Some(entry) = state.session_cache.get(&session_id) {
@@ -50,6 +38,7 @@ pub async fn validate(
         drop(entry);
     }
 
+    let logout_counter = state.logout_counter.load(Ordering::SeqCst);
     let mut tx = state.db_pool.begin().await?;
     match db_sessions::get_valid_session(&mut tx, session_id).await {
         Ok(Some(session)) => {
@@ -62,6 +51,10 @@ pub async fn validate(
                     expires_at: session.expires_at,
                 },
             );
+            if state.logout_counter.load(Ordering::SeqCst) != logout_counter {
+                state.session_cache.remove(&session_id);
+                return Ok(None);
+            }
             Ok(Some(session.user_id))
         }
         Ok(None) => {
@@ -74,11 +67,10 @@ pub async fn validate(
 }
 
 pub async fn end_session(state: &AppState, session_id: Uuid) -> Result<(), sqlx::Error> {
-    let lock = session_lock(state, session_id);
-    let _guard = lock.lock().await;
-    state.session_cache.remove(&session_id);
     let mut tx = state.db_pool.begin().await?;
     db_sessions::delete_session(&mut tx, session_id).await?;
     tx.commit().await?;
+    state.logout_counter.fetch_add(1, Ordering::SeqCst);
+    state.session_cache.remove(&session_id);
     Ok(())
 }

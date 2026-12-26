@@ -1,5 +1,6 @@
 use dashmap::DashMap;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
+use std::sync::atomic::AtomicU64;
 use async_nats::Client;
 use sqlx::PgPool;
 use axum_extra::extract::cookie::Key;
@@ -27,7 +28,7 @@ pub struct AppState {
     pub db_pool: PgPool,
     /// Replica-local cache; logout on another replica can take up to 60 seconds to propagate.
     pub session_cache: Arc<DashMap<Uuid, SessionCacheEntry>>,
-    pub session_locks: Arc<DashMap<Uuid, Arc<Mutex<()>>>>,
+    pub logout_counter: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -40,7 +41,7 @@ impl AppState {
             message_store: Arc::new(MessageStore::new()),
             db_pool,
             session_cache: Arc::new(DashMap::new()),
-            session_locks: Arc::new(DashMap::new()),
+            logout_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
