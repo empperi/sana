@@ -1,4 +1,5 @@
 use futures::StreamExt;
+use async_nats::jetstream::AckKind;
 use crate::state::AppState;
 use crate::messages::ChatMessage;
 use uuid::Uuid;
@@ -6,18 +7,22 @@ use std::future::Future;
 use std::time::Duration;
 
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+pub const READ_MARKER_RETRY_DELAY: Duration = Duration::from_millis(100);
+pub const READ_MARKER_MAX_DELIVERIES: i64 = 5;
 
 /// A message-processing failure and its acknowledgement classification.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ArchiverError {
     Permanent(String),
     Transient(String),
+    MessageNotFound,
 }
 
 impl std::fmt::Display for ArchiverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Permanent(message) | Self::Transient(message) => f.write_str(message),
+        Self::MessageNotFound => f.write_str("message does not exist yet"),
         }
     }
 }
@@ -27,12 +32,14 @@ impl std::fmt::Display for ArchiverError {
 pub enum AckDecision {
     Ack,
     Redeliver,
+    Nak(Duration),
 }
 
 /// Returns whether a successful or permanently failed message should be acknowledged.
 pub fn ack_decision(result: &Result<(), ArchiverError>) -> AckDecision {
     match result {
         Ok(()) | Err(ArchiverError::Permanent(_)) => AckDecision::Ack,
+        Err(ArchiverError::MessageNotFound) => AckDecision::Nak(READ_MARKER_RETRY_DELAY),
         Err(ArchiverError::Transient(_)) => AckDecision::Redeliver,
     }
 }
@@ -65,13 +72,12 @@ pub async fn run_with_ack<F, Fut, A, Afut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), ArchiverError>>,
-    A: FnOnce() -> Afut,
+    A: FnOnce(AckDecision) -> Afut,
     Afut: Future<Output = ()>,
 {
     let result = handler().await;
-    if ack_decision(&result) == AckDecision::Ack {
-        ack().await;
-    }
+    let decision = ack_decision(&result);
+    ack(decision).await;
     result
 }
 
@@ -308,11 +314,34 @@ async fn handle_message(
                         e
                     );
                 }
+                Err(ArchiverError::MessageNotFound) => {
+                    tracing::debug!(
+                        "Archiver: read marker message is not archived yet; scheduling redelivery"
+                    );
+                }
             }
             result
         },
-        || async {
-            let _ = message.ack().await;
+        |decision| async move {
+            match decision {
+                AckDecision::Ack => {
+                    let _ = message.ack().await;
+                }
+                AckDecision::Nak(delay) => {
+                    let delivered = message.info().map(|info| info.delivered).unwrap_or(0);
+                    if delivered >= READ_MARKER_MAX_DELIVERIES {
+                        tracing::error!(
+                            "Archiver: read marker message {} still missing after {} deliveries; acknowledging",
+                            sequence,
+                            delivered
+                        );
+                        let _ = message.ack().await;
+                    } else {
+                        let _ = message.ack_with(AckKind::Nak(Some(delay))).await;
+                    }
+                }
+                AckDecision::Redeliver => {}
+            }
         },
     )
     .await;
@@ -451,7 +480,13 @@ async fn archive_read_marker(
 
     crate::db::messages::update_last_message_read_by_name(&mut tx, channel_name, user_id, message_id)
         .await
-        .map_err(|e| classify_sql("Failed to update read marker in DB", e))?;
+        .map_err(|error| {
+            if matches!(&error, sqlx::Error::RowNotFound) {
+                ArchiverError::MessageNotFound
+            } else {
+                classify_sql("Failed to update read marker in DB", error)
+            }
+        })?;
 
     tx.commit().await
         .map_err(|e| classify_sql("Failed to commit read marker transaction", e))?;

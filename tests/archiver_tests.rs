@@ -248,8 +248,14 @@ async fn test_transient_database_failures_are_not_acknowledged() {
                     stage
                 )))
             },
-            || async {
-                acked.set(true);
+            |decision| {
+                let acked = &acked;
+                let is_ack = decision == archiver::AckDecision::Ack;
+                async move {
+                    if is_ack {
+                        acked.set(true);
+                    }
+                }
             },
         )
         .await;
@@ -268,7 +274,7 @@ async fn test_permanent_poison_message_is_acknowledged() {
                 "invalid payload".to_string(),
             ))
         },
-        || async {
+        |_| async {
             acked.set(true);
         },
     )
@@ -409,14 +415,17 @@ async fn test_process_payload_duplicate_sequence_is_permanent() {
 }
 
 #[tokio::test]
-async fn test_process_payload_unknown_read_marker_is_permanent() {
+async fn test_process_payload_unknown_read_marker_is_retryable() {
     let state = setup_app_state("test_process_payload_unknown_marker").await;
     let (channel, user) = seed_chat_fixture(&state, "unknown-marker").await;
     let payload = read_marker_payload(user.id, Uuid::new_v4());
 
     let result = archiver::process_payload(&channel.name, &payload, 201, &state).await;
-    assert!(matches!(&result, Err(archiver::ArchiverError::Permanent(_))));
-    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+    assert!(matches!(&result, Err(archiver::ArchiverError::MessageNotFound)));
+    assert_eq!(
+        archiver::ack_decision(&result),
+        archiver::AckDecision::Nak(archiver::READ_MARKER_RETRY_DELAY)
+    );
 }
 
 #[tokio::test]
@@ -560,6 +569,143 @@ async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
     }
     assert!(archived, "following valid message was not archived");
     assert_eq!(pending, 0, "bad and good messages should both be acknowledged");
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer() {
+    let state = setup_app_state("test_read_marker_two_archivers").await;
+    let channel_name = format!("nats-retry-{}", Uuid::new_v4());
+    let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
+    let durable_name = format!("test-archiver-retry-{}", Uuid::new_v4());
+    let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
+    let stream = state.jetstream.get_stream(&stream_name).await.unwrap();
+    stream
+        .get_or_create_consumer(
+            &durable_name,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(durable_name.clone()),
+                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::New,
+                filter_subject: subject.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        archiver::start_with_durable_and_stream(
+            state.clone(),
+            durable_name.clone(),
+            stream_name.clone(),
+            subject_prefix.clone(),
+        )
+        .await;
+    }
+
+    let target_id = Uuid::new_v4();
+    let marker = read_marker_payload(user.id, target_id);
+    state
+        .jetstream
+        .publish(subject, marker.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+    let mut redelivered = false;
+    for _ in 0..100 {
+        let info = stream.consumer_info(&durable_name).await.unwrap();
+        if info.num_redelivered > 0 {
+            redelivered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(redelivered, "unknown read marker was not retried");
+
+    let message = archiver_chat_message(target_id, channel.id, user.id, &user.username, Vec::new());
+    sqlx::query(
+        "INSERT INTO messages (id, channel_id, user_id, seq, content, created_at, msg_type) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(message.id)
+    .bind(message.channel_id)
+    .bind(message.user_id)
+    .bind(900i64)
+    .bind(&message.message)
+    .bind(message.timestamp)
+    .bind(&message.msg_type)
+    .execute(&state.db_pool)
+    .await
+    .unwrap();
+
+    let mut last_read = None;
+    let mut pending = 1;
+    for _ in 0..100 {
+        last_read = last_read_id(&state, channel.id, user.id).await;
+        pending = stream.consumer_info(&durable_name).await.unwrap().num_ack_pending;
+        if last_read == Some(target_id) && pending == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(last_read, Some(target_id));
+    assert_eq!(pending, 0);
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_unknown_read_marker_is_acked_after_five_deliveries() {
+    let state = setup_app_state("test_read_marker_delivery_cap").await;
+    let channel_name = format!("nats-cap-{}", Uuid::new_v4());
+    let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
+    let durable_name = format!("test-archiver-cap-{}", Uuid::new_v4());
+    let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
+    let stream = state.jetstream.get_stream(&stream_name).await.unwrap();
+    stream
+        .get_or_create_consumer(
+            &durable_name,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(durable_name.clone()),
+                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::New,
+                filter_subject: subject.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    start_test_archiver(
+        &state,
+        durable_name.clone(),
+        stream_name.clone(),
+        subject_prefix.clone(),
+    )
+    .await;
+    let marker = read_marker_payload(user.id, Uuid::new_v4());
+    state
+        .jetstream
+        .publish(subject, marker.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+    let mut info = stream.consumer_info(&durable_name).await.unwrap();
+    for _ in 0..200 {
+        info = stream.consumer_info(&durable_name).await.unwrap();
+        if info.num_ack_pending == 0 && info.delivered.consumer_sequence >= 5 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(info.num_ack_pending, 0, "marker was not acknowledged: {info:?}");
+    assert!(
+        info.delivered.consumer_sequence >= 5,
+        "marker did not reach five deliveries: {info:?}"
+    );
+    assert_eq!(last_read_id(&state, channel.id, user.id).await, None);
     state.jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
