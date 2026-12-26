@@ -81,7 +81,7 @@
 HTTP create/join retry behavior is outside Phase 3 scope; the existing log-and-return behavior remains unchanged.
 Any retry for those paths requires separate approval.
 
-- [ ] **TDD: correlate STOMP errors and subscription outcomes.** Add tests first in
+- [x] **TDD: correlate STOMP errors and subscription outcomes.** Add tests first in
   `frontend/tests/stomp_tests.rs` and `frontend/tests/websocket_service_tests.rs` for structured `ERROR` frames
   (message, destination, optional receipt ID), `ERROR` followed by `RECEIPT`, `Metadata` success, missing responses,
   and duplicate/system-channel cases. For subscribes sent with a receipt, the server sends `ERROR` or `Metadata`
@@ -91,19 +91,19 @@ Any retry for those paths requires separate approval.
   ordinary subscription, `RECEIPT` alone is not success; `Metadata` is required, except for the already-subscribed
   case above. Define separate behavior for `system.channels` and duplicate active subscriptions. Coordinate with
   the active correctness track's `message_id` extension without duplicating it.
-- [ ] **TDD: make connection setup and reconnect failures explicit.** Add tests first in
+- [~] **TDD: make connection setup and reconnect failures explicit.** Add tests first in
   `frontend/tests/websocket_service_tests.rs` for partial setup, missing `CONNECTED`/receipt responses, read/write
   failures, and persistent-failure backoff. Extract or inject delays/timeouts so these paths can be tested without
   browser-only FFI. Update `frontend/src/services/websocket.rs` (`connection_loop`) so partial setup failures return
   `false`; reset reconnect `attempts` only after the connection has stayed up for a set stability interval (for
   example 10 s), and always wait before reconnecting. Preserve `Disconnected` status and exponential backoff. Cover
   main-loop termination as well as setup failures, including a server that accepts and immediately closes.
-- [ ] **TDD: preserve outgoing frames.** Add tests first in `frontend/tests/websocket_service_tests.rs` with a
+- [x] **TDD: preserve outgoing frames.** Add tests first in `frontend/tests/websocket_service_tests.rs` with a
   failing sink after one or more frames, including newer frames enqueued during failure. Update
   `flush_outgoing_buffer` in `frontend/src/services/websocket.rs` so the failed frame and every remaining unsent
   frame are restored to the **front** of `outgoing_buffer` in their original order. Also preserve and order the
   current frame when `main_message_loop` encounters a write error.
-- [ ] **TDD: preserve failed local send handoffs.** Add tests first in
+- [x] **TDD: preserve failed local send handoffs.** Add tests first in
   `frontend/tests/websocket_service_tests.rs` and `frontend/tests/logic_tests.rs` for a missing service, closed/full
   channel, and persistent send failure. Extract `handle_send_message` from `frontend/src/main.rs` into a public
   `frontend/src/logic.rs` helper generic over `StompClient`. Change `StompClient::send` in
@@ -114,7 +114,7 @@ Any retry for those paths requires separate approval.
   Keep the typed text and attachments and show an error; because `ChatWindow::on_submit` clears the input
   unconditionally, `on_send_message` must report success or failure. Define terminal failure behavior. Migrate
   read-marker and subscription callers with the API change; Phase 4 owns read-marker retry.
-- [x] **TDD: retry failed channel subscriptions.** Add tests first in
+- [~] **TDD: retry failed channel subscriptions.** Add tests first in
   `frontend/tests/websocket_service_tests.rs` and `frontend/tests/state_tests.rs` for a failed `SUBSCRIBE` followed
   by a retry on the same socket, persistent failure, and no duplicate in-flight subscribes. Update
   `frontend/src/logic.rs` (`finalize_channel_join`) and `frontend/src/hooks/use_chat_websocket.rs` so
@@ -125,7 +125,7 @@ Any retry for those paths requires separate approval.
   and connection tasks. Implement this before logout so logout can cancel pending retries.
   Deferred edge cases: missing-response timeouts and logout cancellation remain separate tasks because
   they require lifecycle/generation state; this step does not claim to handle them.
-- [ ] **TDD: reset state and cancel work on logout.** Add tests first in
+- [x] **TDD: reset state and cancel work on logout.** Add tests first in
   `frontend/tests/state_tests.rs` and `frontend/tests/logic_tests.rs` for logout followed by another user's login,
   including component dispatch and cancellation/generation behavior. Add the appropriate `ChatAction` in
   `frontend/src/logic.rs` and `frontend/src/state.rs`, and invoke it from `frontend/src/components/profile_menu.rs`.
@@ -134,7 +134,18 @@ Any retry for those paths requires separate approval.
 - [~] Conductor — User Manual Verification 'Phase 3' (Protocol in workflow.md): parse and display an `ERROR` frame;
   simulate failed send handoff and partial connection setup; fail an outgoing write mid-flush and inspect buffer
   order; fail a subscription and retry it; log out and log in as another user in the same tab. Run the focused
-  frontend tests.
+  frontend tests. Automated unit and E2E coverage exists; the full manual fault-injection checklist was not run.
+
+  Final audit caveats not changed in this pass:
+  - The default response timeout is still 10 s rather than the requested 45 s subscribe-receipt allowance.
+  - Transient retry outcomes do not emit the sidebar failure callback, so the transient failure UI is not shown.
+  - The requested real-loop ERROR/RECEIPT/delayed-SUBSCRIBE/Metadata regression was not added; existing retry tests
+    call manager helpers directly.
+  - Some error paths temporarily restore SUBSCRIBE frames to `outgoing_buffer`; frames are partitioned before socket
+    writes, but this does not match the literal "never put" wording.
+
+  Skipped as out of scope: HTTP create/join retries, Phase 4 work, `src/logic/nats.rs`, and the active correctness
+  track's server-publish failed-message/read-marker work.
 
 ## Phase 4 — Authentication, sessions, and destination round-trip checks
 
@@ -163,12 +174,15 @@ Any retry for those paths requires separate approval.
 
 ## Phase 5 — Final verification
 
-- [ ] Run the affected backend and frontend test files for every changed behavior, including the new edge cases and
+- [x] Run the affected backend and frontend test files for every changed behavior, including the new edge cases and
   concurrent attachment cases.
-- [ ] Run `cargo clippy -- -D warnings` in the backend crate and in `frontend/`; fix every warning introduced by
+- [x] Run `cargo clippy -- -D warnings` in the backend crate and in `frontend/`; fix every warning introduced by
   these changes.
-- [ ] Run the required E2E suite with
-  `docker compose -f docker-compose.e2e.yml --project-name sana-e2e up --wait`, then from `e2e/` run
+- [x] Run the required E2E suite with
+  `docker compose -f docker-compose.e2e.yml --project-name sana-e2e up --wait --build`, then from `e2e/` run
   `npx playwright test --reporter=list`.
+  The two new reliability scenarios passed in Chromium and Firefox. The full run had 33 passing tests and one
+  unrelated existing Firefox PDF-download timeout at `e2e/tests/attachments.spec.ts:170`; that test was not changed.
+  The initial stack start also encountered host port 4222 already allocated; a temporary override was used and removed.
 - [ ] Confirm the active tracks' acceptance criteria remain separately satisfied and no fan-out acknowledgement or
-  history/scaling implementation was duplicated here.
+  history/scaling implementation was duplicated here. Not independently revalidated in this final pass.
