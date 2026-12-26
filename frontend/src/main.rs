@@ -191,7 +191,9 @@ pub fn chat_app() -> Html {
                             }).collect();
                             dispatch.emit(ChatAction::PrependHistory { channel: channel_name, history: entries });
                         }
-                        Err(e) => gloo_console::error!(format!("Failed to load history: {}", e)),
+                        Err(e) => {
+                            gloo_console::error!(format!("Failed to load history: {}", e));
+                        }
                     }
                 });
             }
