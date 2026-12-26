@@ -111,7 +111,9 @@ pub fn use_auth_check() -> AuthCheckState {
 
     let retry = {
         let retry_generation = retry_generation.clone();
+        let auth_check_error = auth_check_error.clone();
         Callback::from(move |()| {
+            auth_check_error.set(None);
             let current = *retry_generation;
             retry_generation.set(current.saturating_add(1));
         })
