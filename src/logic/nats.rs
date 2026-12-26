@@ -1,11 +1,12 @@
 use futures::StreamExt;
 use crate::state::AppState;
 
-pub async fn start_nats_subscriber(state: AppState) {
+pub async fn start_nats_subscriber(state: AppState, config: &crate::config::Config) {
     start_nats_subscriber_with_stream(
         state,
         crate::logic::stream::DEFAULT_STREAM_NAME.to_string(),
         "topic".to_string(),
+        config,
     )
     .await;
 }
@@ -14,7 +15,9 @@ pub async fn start_nats_subscriber_with_stream(
     state: AppState,
     stream_name: String,
     subject_prefix: String,
+    config: &crate::config::Config,
 ) {
+    let config = config.clone();
     tokio::spawn(async move {
         loop {
             let jetstream = state.jetstream.clone();
@@ -32,6 +35,7 @@ pub async fn start_nats_subscriber_with_stream(
                         &state.db_pool,
                         &stream_name,
                         vec![format!("{subject_prefix}.>")],
+                        &config,
                     )
                     .await
                     {

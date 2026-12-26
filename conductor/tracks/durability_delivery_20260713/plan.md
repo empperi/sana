@@ -40,18 +40,18 @@
   silently using the default. Reject hour values that overflow the JetStream duration.
 
 ### 1.2 Apply limits at startup and recreation
-- [ ] Task: Build the JetStream stream config in `src/logic/stream.rs` from the validated retention
+- [x] Task: Build the JetStream stream config in `src/logic/stream.rs` from the validated retention
   settings. Use it for both creation and updates in `ensure_stream_with_subjects`; do not add a separate
   setup function in `main.rs`.
-- [ ] Task: For an existing stream, run the behind-database check first, read its current config, change
+- [x] Task: For an existing stream, run the behind-database check first, read its current config, change
   only `max_age` and `max_bytes`, and call `update_stream`. Preserve `first_sequence` and every other
   setting; never delete a stream.
-- [ ] Task: Pass the same limits through `main.rs`, archiver stream recovery, and fan-out subscriber
+- [x] Task: Pass the same limits through `main.rs`, archiver stream recovery, and fan-out subscriber
   stream recovery so every path uses them.
-- [ ] Task: Treat update errors as fatal at startup. For NATS error 10047 (`insufficient storage
+- [x] Task: Treat update errors as fatal at startup. For NATS error 10047 (`insufficient storage
   resources available`), the error must name `STREAM_MAX_BYTES` and say to lower it or give NATS more
   storage.
-- [ ] Task: Add integration tests with unique stream names for applying limits to an existing stream
+- [x] Task: Add integration tests with unique stream names for applying limits to an existing stream
   without losing `first_sequence`, a recreated stream receiving the limits, and the 10047 error text.
 
 ### 1.3 Archiver trim tolerance

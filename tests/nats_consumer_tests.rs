@@ -43,6 +43,7 @@ async fn test_nats_broadcast_relay() {
         state.clone(),
         stream_name.clone(),
         subject_prefix.clone(),
+        &Config::new().unwrap(),
     )
     .await;
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -92,6 +93,7 @@ async fn test_nats_system_channel_relay() {
         state.clone(),
         stream_name.clone(),
         subject_prefix.clone(),
+        &Config::new().unwrap(),
     )
     .await;
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;

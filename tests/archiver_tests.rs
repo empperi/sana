@@ -605,6 +605,7 @@ async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer()
             durable_name.clone(),
             stream_name.clone(),
             subject_prefix.clone(),
+            &Config::new().unwrap(),
         )
         .await;
     }
@@ -746,6 +747,7 @@ async fn start_test_archiver(
         durable_name,
         stream_name,
         subject_prefix,
+        &Config::new().unwrap(),
     )
     .await;
 }

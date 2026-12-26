@@ -42,6 +42,7 @@ async fn setup_app(ctx: &TestContext, key: Key) -> (axum::Router, AppState, Stri
         durable_name,
         stream_name.clone(),
         subject_prefix.clone(),
+        &Config::new().unwrap(),
     )
     .await;
 

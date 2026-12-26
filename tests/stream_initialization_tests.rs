@@ -41,6 +41,94 @@ fn test_existing_stream_behind_database_is_rejected() {
 }
 
 #[tokio::test]
+async fn test_existing_stream_retention_limits_preserve_first_sequence() {
+    let ctx = TestContext::new("test_stream_retention_existing").await;
+    let (_, jetstream) = nats_context().await;
+    let stream_name = unique_stream_name();
+    let subject_prefix = format!("test-{}", Uuid::new_v4());
+    jetstream
+        .create_stream(stream_config(&stream_name, 7, &subject_prefix))
+        .await
+        .unwrap();
+    let mut config = Config::new().unwrap();
+    config.stream_max_age_hours = 1;
+    config.stream_max_bytes = 1024;
+
+    ensure_stream_with_subjects(
+        &jetstream,
+        &ctx.pool,
+        &stream_name,
+        vec![format!("{subject_prefix}.>")],
+        &config,
+    )
+    .await
+    .unwrap();
+
+    let mut stream = jetstream.get_stream(&stream_name).await.unwrap();
+    let info = stream.info().await.unwrap();
+    assert_eq!(info.config.max_age, std::time::Duration::from_secs(3600));
+    assert_eq!(info.config.max_bytes, 1024);
+    assert_eq!(info.state.first_sequence, 7);
+    jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_recreated_stream_has_retention_limits() {
+    let ctx = TestContext::new("test_stream_retention_recreated").await;
+    let (_, jetstream) = nats_context().await;
+    let stream_name = unique_stream_name();
+    let subject_prefix = format!("test-{}", Uuid::new_v4());
+    let mut config = Config::new().unwrap();
+    config.stream_max_age_hours = 2;
+    config.stream_max_bytes = 2048;
+
+    ensure_stream_with_subjects(
+        &jetstream,
+        &ctx.pool,
+        &stream_name,
+        vec![format!("{subject_prefix}.>")],
+        &config,
+    )
+    .await
+    .unwrap();
+
+    let mut stream = jetstream.get_stream(&stream_name).await.unwrap();
+    let info = stream.info().await.unwrap();
+    assert_eq!(info.config.max_age, std::time::Duration::from_secs(7200));
+    assert_eq!(info.config.max_bytes, 2048);
+    jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_stream_storage_quota_error_names_setting() {
+    let ctx = TestContext::new("test_stream_retention_quota").await;
+    let (_, jetstream) = nats_context().await;
+    let stream_name = unique_stream_name();
+    let subject_prefix = format!("test-{}", Uuid::new_v4());
+    jetstream
+        .create_stream(stream_config(&stream_name, 1, &subject_prefix))
+        .await
+        .unwrap();
+    let mut config = Config::new().unwrap();
+    config.stream_max_bytes = i64::MAX;
+
+    let error = ensure_stream_with_subjects(
+        &jetstream,
+        &ctx.pool,
+        &stream_name,
+        vec![format!("{subject_prefix}.>")],
+        &config,
+    )
+    .await
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("STREAM_MAX_BYTES"), "{message}");
+    assert!(message.contains("lower"), "{message}");
+    assert!(message.contains("storage"), "{message}");
+    jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_existing_stream_behind_database_is_refused() {
     let ctx = TestContext::new("test_stream_refuses_behind").await;
     let (_, jetstream) = nats_context().await;
@@ -57,12 +145,14 @@ async fn test_existing_stream_behind_database_is_refused() {
         &ctx.pool,
         &stream_name,
         vec![format!("{subject_prefix}.>")],
+        &Config::new().unwrap(),
     )
     .await
     .unwrap_err();
 
     assert!(error.to_string().contains("behind database maximum"));
-    assert!(error.to_string().contains("recreate"));
+    assert!(error.to_string().contains("refusing to update"));
+    assert!(error.to_string().contains("unarchived messages"));
     jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
@@ -84,6 +174,7 @@ async fn test_archiver_retries_initialization_after_stream_behind_database() {
         format!("test-archiver-{}", Uuid::new_v4()),
         stream_name.clone(),
         subject_prefix.clone(),
+        &Config::new().unwrap(),
     )
     .await;
 
@@ -120,6 +211,7 @@ async fn test_new_stream_archives_all_200_messages_after_sequence_175() {
         &ctx.pool,
         &stream_name,
         vec![format!("{subject_prefix}.>")],
+        &Config::new().unwrap(),
     )
     .await
     .unwrap();
@@ -132,6 +224,7 @@ async fn test_new_stream_archives_all_200_messages_after_sequence_175() {
         format!("test-archiver-{}", Uuid::new_v4()),
         stream_name.clone(),
         subject_prefix.clone(),
+        &Config::new().unwrap(),
     )
     .await;
     publish_messages(
@@ -162,6 +255,7 @@ async fn test_archiver_recovers_when_stream_disappears() {
         format!("test-archiver-{}", Uuid::new_v4()),
         stream_name.clone(),
         subject_prefix.clone(),
+        &Config::new().unwrap(),
     )
     .await;
 

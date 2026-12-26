@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
     db::run_migrations(&db_pool)
         .await
         .context("Failed to run database migrations")?;
-    stream::ensure_stream(&jetstream, &db_pool, stream::DEFAULT_STREAM_NAME)
+    stream::ensure_stream(&jetstream, &db_pool, stream::DEFAULT_STREAM_NAME, &config)
         .await
         .context("Failed to initialize JetStream")?;
     tracing::info!("JetStream initialized");
@@ -111,8 +111,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Start background tasks
-    nats::start_nats_subscriber(app_state.clone()).await;
-    archiver::start(app_state.clone()).await;
+    nats::start_nats_subscriber(app_state.clone(), &config).await;
+    archiver::start(app_state.clone(), &config).await;
 
     let app = sana::router::create_router(combined_state);
 

@@ -122,16 +122,21 @@ pub async fn process_payload(
 /// Starts the PostgreSQL archiver background task.
 /// This task subscribes to the NATS JetStream "SANA" stream using a durable consumer
 /// and saves every incoming chat message to the database.
-pub async fn start(state: AppState) {
-    start_with_durable(state, "postgres-archiver".to_string()).await;
+pub async fn start(state: AppState, config: &crate::config::Config) {
+    start_with_durable(state, "postgres-archiver".to_string(), config).await;
 }
 
-pub async fn start_with_durable(state: AppState, durable_name: String) {
+pub async fn start_with_durable(
+    state: AppState,
+    durable_name: String,
+    config: &crate::config::Config,
+) {
     start_with_durable_and_stream(
         state,
         durable_name,
         crate::logic::stream::DEFAULT_STREAM_NAME.to_string(),
         "topic".to_string(),
+        config,
     )
     .await;
 }
@@ -140,12 +145,14 @@ async fn initialize_deliver_policy(
     state: &AppState,
     stream_name: &str,
     subject_prefix: &str,
+    config: &crate::config::Config,
 ) -> anyhow::Result<async_nats::jetstream::consumer::DeliverPolicy> {
     crate::logic::stream::ensure_stream_with_subjects(
         &state.jetstream,
         &state.db_pool,
         stream_name,
         vec![format!("{subject_prefix}.>")],
+        config,
     )
     .await?;
 
@@ -178,12 +185,14 @@ pub async fn start_with_durable_and_stream(
     durable_name: String,
     stream_name: String,
     subject_prefix: String,
+    config: &crate::config::Config,
 ) {
     let jetstream = state.jetstream.clone();
+    let config = config.clone();
 
     tokio::spawn(async move {
         let deliver_policy = loop {
-            match initialize_deliver_policy(&state, &stream_name, &subject_prefix).await {
+            match initialize_deliver_policy(&state, &stream_name, &subject_prefix, &config).await {
                 Ok(policy) => break policy,
                 Err(error) => {
                     tracing::error!(
@@ -210,6 +219,7 @@ pub async fn start_with_durable_and_stream(
                         &state.db_pool,
                         &stream_name,
                         vec![format!("{subject_prefix}.>")],
+                        &config,
                     )
                     .await
                     {
