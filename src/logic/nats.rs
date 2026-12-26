@@ -10,7 +10,19 @@ pub async fn start_nats_subscriber(state: AppState) {
             let stream = match jetstream.get_stream("SANA").await {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::error!("NATS Subscriber: Failed to get stream: {}. Retrying in 2s...", e);
+                    tracing::error!(
+                        "NATS Subscriber: Failed to get stream: {}. Attempting recovery",
+                        e
+                    );
+                    if let Err(recovery_error) = crate::logic::stream::ensure_stream(
+                        &jetstream,
+                        &state.db_pool,
+                        crate::logic::stream::DEFAULT_STREAM_NAME,
+                    )
+                    .await
+                    {
+                        tracing::error!("NATS Subscriber: Stream recovery failed: {recovery_error}");
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     continue;
                 }

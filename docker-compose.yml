@@ -40,7 +40,7 @@ services:
 
   nats:
     image: nats:latest
-    command: ["-js"]
+    command: ["-js", "-sd", "/data"]
     deploy:
       resources:
         limits:
@@ -48,6 +48,8 @@ services:
     ports:
       - "4222:4222"
       - "8222:8222"
+    volumes:
+      - nats-data:/data
 
   db:
     image: postgres:16-alpine
@@ -82,3 +84,4 @@ services:
 volumes:
   pgdata:
   attachment-data:
+  nats-data:

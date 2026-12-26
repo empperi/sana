@@ -116,9 +116,36 @@ pub async fn start(state: AppState) {
 }
 
 pub async fn start_with_durable(state: AppState, durable_name: String) {
+    start_with_durable_and_stream(
+        state,
+        durable_name,
+        crate::logic::stream::DEFAULT_STREAM_NAME.to_string(),
+        "topic".to_string(),
+    )
+    .await;
+}
+
+pub async fn start_with_durable_and_stream(
+    state: AppState,
+    durable_name: String,
+    stream_name: String,
+    subject_prefix: String,
+) {
     let jetstream = state.jetstream.clone();
     
-    let deliver_policy = match jetstream.get_stream("SANA").await {
+    if let Err(error) = crate::logic::stream::ensure_stream_with_subjects(
+        &jetstream,
+        &state.db_pool,
+        &stream_name,
+        vec![format!("{subject_prefix}.>")],
+    )
+    .await
+    {
+        tracing::error!("Archiver: Stream initialization failed: {error}");
+        return;
+    }
+
+    let deliver_policy = match jetstream.get_stream(&stream_name).await {
         Ok(mut stream) => {
             let info = stream.info().await.ok();
             let first_stream_seq = info.map(|i| i.state.first_sequence).unwrap_or(1);
@@ -148,10 +175,24 @@ pub async fn start_with_durable(state: AppState, durable_name: String) {
     tokio::spawn(async move {
         tracing::info!("Archiver: Background task started");
         loop {
-            let stream = match jetstream.get_stream("SANA").await {
+            let stream = match jetstream.get_stream(&stream_name).await {
                 Ok(stream) => stream,
                 Err(e) => {
-                    tracing::error!("Archiver: Failed to get stream for consumer: {}. Retrying", e);
+                    tracing::error!(
+                        "Archiver: Failed to get stream '{}': {}. Attempting recovery",
+                        stream_name,
+                        e
+                    );
+                    if let Err(recovery_error) = crate::logic::stream::ensure_stream_with_subjects(
+                        &jetstream,
+                        &state.db_pool,
+                        &stream_name,
+                        vec![format!("{subject_prefix}.>")],
+                    )
+                    .await
+                    {
+                        tracing::error!("Archiver: Stream recovery failed: {recovery_error}");
+                    }
                     tokio::time::sleep(RECONNECT_DELAY).await;
                     continue;
                 }
@@ -187,7 +228,11 @@ pub async fn start_with_durable(state: AppState, durable_name: String) {
                 }
             };
 
-            match process_stream(messages, |message| handle_message(message, &state)).await {
+            match process_stream(messages, |message| {
+                handle_message(message, &state, &subject_prefix)
+            })
+            .await
+            {
                 Ok(()) => tracing::warn!("Archiver: Message stream ended; reconnecting"),
                 Err(e) => tracing::error!("Archiver: Message stream failed: {}. Reconnecting", e),
             }
@@ -196,10 +241,15 @@ pub async fn start_with_durable(state: AppState, durable_name: String) {
     });
 }
 
-async fn handle_message(message: async_nats::jetstream::message::Message, state: &AppState) {
+async fn handle_message(
+    message: async_nats::jetstream::message::Message,
+    state: &AppState,
+    subject_prefix: &str,
+) {
     let subject = message.subject.to_string();
     tracing::debug!("Archiver: Received message on subject: {}", subject);
-    let Some(encoded_channel_name) = subject.strip_prefix("topic.") else { 
+    let prefix = format!("{subject_prefix}.");
+    let Some(encoded_channel_name) = subject.strip_prefix(&prefix) else {
         tracing::warn!("Archiver: Received message with invalid subject: {}", subject);
         let _ = message.ack().await;
         return; 

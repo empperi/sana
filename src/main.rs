@@ -5,7 +5,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use sana::state::{AppState, CombinedState};
 use sana::config::Config;
 use sana::db;
-use sana::logic::{nats, archiver};
+use sana::logic::{nats, archiver, stream};
 use uuid::Uuid;
 use axum_extra::extract::cookie::Key;
 
@@ -35,19 +35,6 @@ async fn main() -> anyhow::Result<()> {
     
     let jetstream = async_nats::jetstream::new(nats_client.clone());
 
-    // Create or get the stream
-    tracing::info!("Initializing JetStream...");
-    let stream_config = async_nats::jetstream::stream::Config {
-        name: "SANA".to_string(),
-        subjects: vec!["topic.>".to_string()],
-        ..Default::default()
-    };
-    
-    let _ = jetstream.get_or_create_stream(stream_config)
-        .await
-        .context("Failed to initialize JetStream")?;
-    tracing::info!("JetStream initialized");
-
     // Connect to Database
     tracing::info!("Connecting to database...");
     let mut db_pool = None;
@@ -67,6 +54,10 @@ async fn main() -> anyhow::Result<()> {
     db::run_migrations(&db_pool)
         .await
         .context("Failed to run database migrations")?;
+    stream::ensure_stream(&jetstream, &db_pool, stream::DEFAULT_STREAM_NAME)
+        .await
+        .context("Failed to initialize JetStream")?;
+    tracing::info!("JetStream initialized");
     
     if db::check_connection(&db_pool).await.unwrap_or(false) {
         tracing::info!("Successfully connected to database and ran migrations");
