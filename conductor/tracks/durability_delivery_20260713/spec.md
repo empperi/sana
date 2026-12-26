@@ -8,8 +8,8 @@ three defects that cause data loss or unbounded growth:
 1. **B3 — Unbounded JetStream retention.** The `SANA` stream is created with no `max_age`/`max_bytes` limits, so
    every message and read marker is retained forever → guaranteed disk exhaustion.
 2. **B5 — A message burst silently kills live delivery.** The per-subscription forwarding task exits on
-   `broadcast::error::RecvError::Lagged` (buffer is 100), so the client stops receiving that channel while still
-   believing it is subscribed.
+  `broadcast::error::RecvError::Lagged` (buffer is 1024), so the client stops receiving that channel while still
+  believing it is subscribed.
 3. **B7 — Server-side NATS consumer restarts lose live messages.** The fan-out consumer uses
    `DeliverPolicy::New`; when its message loop errors and the outer loop recreates it, everything published in
    between is never broadcast to that replica's connected clients.
@@ -37,27 +37,38 @@ three defects that cause data loss or unbounded growth:
 ### Lagged-subscriber recovery
 
 - Do not use the old `MessageStore` back-fill. After `Lagged`, missed messages are the oldest ones,
-  while `MessageStore` holds only the newest 100, which remain in the broadcast buffer; back-fill
-  recovers nothing with either buffer size.
+  while `MessageStore` holds only the newest 100. Restore broadcast capacity to 1024 as one shared
+  constant; this makes lag rarer, and JetStream replay handles the remaining gap.
+- Carry the stream sequence next to the payload in the broadcast channel so read markers and joins have
+  a sequence too, without changing the client JSON.
 - On `Lagged`, capture the stream's last sequence and replay the channel's subject from
   `last_forwarded_seq + 1` through that captured sequence, then continue live. Skip live messages already
   sent by the replay using their sequence numbers.
-- Track the sequence of every entry, including read markers; currently only chat messages carry one.
-  Initialize the cursor from the greatest sequence sent during initial history, or from
-  `last_seen_seq.unwrap_or(0)` if no history was sent. A lag before the first live message therefore
-  starts at that initial cursor + 1.
+- Track the sequence of every entry, including read markers. Initialize the cursor from the greatest
+  sequence sent during initial history. If no history was sent and the cursor is 0, capture the stream's
+  last sequence before creating the live subscription and use that as the initial cursor instead of
+  replaying all retained history.
+- Advance the cursor only after the entry was sent to the socket queue. If the task lags again during or
+  after a replay, replay again from the cursor.
+- Finish replay when the filtered consumer reports nothing pending, including when there is nothing to
+  replay. Do not wait for the captured stream sequence: it may belong to another channel and cause a hang.
 - If the replay start is trimmed, replay from the first available sequence and log a warning. Sequence
-  gaps can be read markers, so do not claim certain message loss. If replay fails, log and surface an
-  STOMP `ERROR` when possible, then retry or recover; never stop silently while the socket is open.
+  gaps can be read markers, so do not claim certain message loss. If replay fails, log it and retry from
+  the same cursor with capped backoff. Do not send an STOMP `ERROR`: a repeated `SUBSCRIBE` for an active
+  channel is ignored, so a client retry would not recover anything. Never stop silently while the socket
+  is open.
 - `system.channels` needs separate recovery, such as resending the current channel list.
 
 
 ### Fan-out consumer gap-free restart
 
 - Before creating the first consumer, record the stream's last sequence and initialize the resume cursor
-  from it. Do not rely on `0 => New`, which loses messages if the consumer fails before processing its
-  first message. Resume with `ByStartSequence(last + 1)` using checked arithmetic; for an empty stream,
-  use its first sequence (or 1 when empty).
+  from it. Resume with `ByStartSequence(last + 1)` using checked arithmetic. If reading the last sequence
+  fails, retry; never fall back to `New`.
+- Remove the special case for an empty stream. NATS reports `first_sequence - 1` as the last sequence, so
+  `last + 1` is correct even for an empty stream.
+- If the cursor is past the stream's last sequence, the stream was recreated: log a warning and restart
+  from its first sequence.
 - Advance the cursor for every received message with a valid stream sequence, including messages skipped
   as invalid. Capture the sequence before early returns for invalid subjects, payloads, or processing
   failures; do not advance only after successful processing.
@@ -75,9 +86,11 @@ three defects that cause data loss or unbounded growth:
    configured `max_age`/`max_bytes` without losing `first_sequence`; recreated streams also have limits.
 3. NATS error 10047 produces the required `STREAM_MAX_BYTES` error text.
 4. A slow subscriber missing more than 100 messages receives every message id exactly once through
-   JetStream replay and continues receiving afterwards, including the defined edge cases.
-5. Simulated consumer restart, including failure before the first message and invalid messages, delivers
-   messages published during the gap without skipping the resume cursor.
+  JetStream replay and continues receiving afterwards, including a newest stream message in another
+  channel, an empty replay, and the defined cursor and failure edge cases.
+5. Simulated consumer restart, including failure before the first message, invalid messages, empty
+  streams, last-sequence read retries, and stream recreation, delivers messages published during the gap
+  without skipping the resume cursor.
 6. `EXPLAIN` on the history query uses the new index (manual check is fine; the migration itself must
    apply cleanly on an existing database).
 7. Existing archiver, WS, and E2E test suites stay green (E2E runs 2 replicas — cross-instance delivery

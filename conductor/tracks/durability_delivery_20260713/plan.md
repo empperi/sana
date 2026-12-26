@@ -10,7 +10,7 @@
   `AppState.channels` (`src/state.rs`).
 - **Forwarding tasks:** `src/logic/ws_logic.rs::spawn_forwarding_task` — one task per (socket, channel), reads the
   broadcast receiver, writes STOMP MESSAGE frames into the socket's mpsc sender.
-- **Broadcast channels** are created in three places with capacity 100: `state.rs::load_channels_from_db` (twice)
+- **Broadcast channels** are created in three places with capacity 1024: `state.rs::load_channels_from_db` (twice)
   and `ws_logic.rs::get_or_create_broadcast_channel`. Keep the capacity as a single named constant.
 - **Archiver:** `src/logic/archiver.rs` — durable pull consumer, resumes from `MAX(seq)` in the DB, falls back to
   `DeliverPolicy::All` when the stream was trimmed past it.
@@ -74,20 +74,31 @@
 
 ### 2.1 Replace MessageStore back-fill
 - [ ] Task: Do not implement the old `MessageStore` back-fill. After `Lagged`, the missed messages are
-  the oldest ones, while `MessageStore` holds only the newest 100, which are still in the broadcast
-  buffer. The old back-fill therefore recovers nothing with a buffer of 100 or 1024.
+  the oldest ones, while `MessageStore` holds only the newest 100. The broadcast capacity is restored to
+  1024 as one shared constant used by every broadcast channel creation site; this makes lag rarer, and
+  JetStream replay handles the remaining gap.
+- [ ] Task: Carry the stream sequence next to the payload in the broadcast channel so read markers and
+  joins have a sequence too, without changing the client JSON.
 - [ ] Task: On `Lagged`, capture the stream's last sequence at that moment and replay the channel's
   subject from `last_forwarded_seq + 1` through the captured last sequence. Then continue live forwarding.
   Skip live messages that the replay already sent, using their sequence numbers; do not skip later live
   messages.
-- [ ] Task: Track the stream sequence of every entry, including read markers. Today only chat messages
-  carry one. Initialize the cursor from the greatest sequence sent during initial history, or from
-  `last_seen_seq.unwrap_or(0)` when no history was sent. Thus a subscriber that lags before its first live
-  message replays from that initial cursor + 1.
+- [ ] Task: Track the stream sequence of every entry, including read markers. Initialize the cursor from
+  the greatest sequence sent during initial history. If no history was sent and the cursor is 0, capture
+  the stream's last sequence before creating the live subscription and use that as the initial cursor;
+  do not replay all retained history. A lag before the first live message then starts at that cursor + 1.
+- [ ] Task: Advance the cursor only after the entry was sent to the socket queue. If the task lags again
+  during or after a replay, replay again from the cursor.
+- [ ] Task: Finish replay when the filtered consumer reports nothing pending, including when there is
+  nothing to replay. Do not wait until the captured stream sequence is received: the last stream message
+  may belong to another channel and the replay would hang. Add a test where the newest stream message is
+  in another channel.
 - [ ] Task: If the replay start has already been trimmed, replay from the stream's first available
   sequence and log a warning; do not claim that messages were certainly lost because read markers can
-  also create gaps. If replay fails, log and surface an STOMP `ERROR` when possible, then retry or
-  recover without silently stopping the task while the socket is open. Only `Closed` or a socket send
+  also create gaps.
+- [ ] Task: If replay fails, log it and retry from the same cursor with capped backoff. Do not send a
+  STOMP `ERROR`: the server ignores a repeated `SUBSCRIBE` for an active channel, so a client retry would
+  not recover anything. Never stop silently while the socket is open; only `Closed` or a socket send
   failure may terminate it.
 - [ ] Task: Give `system.channels` its own recovery, for example resending the current channel list on
   `Lagged` or replay failure, and then continue live forwarding.
@@ -95,7 +106,8 @@
 ### 2.2 Verification
 - [ ] Task: Add an integration-style test with a slow subscriber that misses more than 100 messages and
   still receives every message id exactly once, including messages after the replay. Cover a lag before
-  the first live message, a trimmed replay start, replay failure, and `system.channels` recovery.
+  the first live message, a trimmed replay start, replay failure, `system.channels` recovery, and a newest
+  stream message belonging to another channel.
 
 ### 2.3 Conductor — User Manual Verification 'Phase 2'
 - [ ] Task: Conductor — User Manual Verification 'Phase 2' (Protocol in workflow.md).
@@ -104,18 +116,21 @@
 
 ### 3.1 Initialize and advance the resume cursor
 - [ ] Task: Before creating the first consumer, read the stream's last sequence and initialize the
-  fan-out resume cursor from it. Do not use `0 => New` as a substitute: a consumer failure before the
-  first processed message would still lose messages. Use `ByStartSequence(last + 1)` when resuming,
-  with checked arithmetic. For an empty stream, use its first sequence (or 1 when empty) so messages
-  published between capture and consumer creation are not skipped.
+  fan-out resume cursor from it. Use `ByStartSequence(last + 1)` when resuming, with checked arithmetic.
+  If reading the stream's last sequence fails, retry; never fall back to `New`.
+- [ ] Task: Remove the special case for an empty stream. NATS reports `first_sequence - 1` as the last
+  sequence, so `last + 1` is correct even for an empty stream.
+- [ ] Task: If the cursor is past the stream's last sequence, the stream was recreated: log a warning and
+  restart from its first sequence.
 - [ ] Task: Advance the cursor for every received message with a valid stream sequence, including
   messages skipped as invalid. Capture the sequence before returning early for an invalid subject,
   payload, or other processing failure; do not advance only after successful processing.
 
 ### 3.2 Consumer policy and verification
 - [ ] Task: Extract a pure `fanout_deliver_policy` helper and use it whenever the ordered consumer is
-  built. Add tests for failure before the first message, messages published during a consumer gap, and
-  invalid messages that must still advance the cursor. Duplicates are acceptable; assert on message IDs.
+  built. Add tests for failure before the first message, messages published during a consumer gap,
+  invalid messages that must still advance the cursor, empty streams, last-sequence read retries, and a
+  recreated stream. Duplicates are acceptable; assert on message IDs.
 
 ### 3.3 Conductor — User Manual Verification 'Phase 3'
 - [ ] Task: Conductor — User Manual Verification 'Phase 3' (Protocol in workflow.md).
