@@ -107,7 +107,7 @@ async fn test_get_messages_limit_too_high() {
 // Helper functions and fixtures below
 
 async fn setup_app(ctx: &TestContext, key: Key) -> axum::Router {
-    let config = sana::config::Config::load(None);
+    let config = sana::config::Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());

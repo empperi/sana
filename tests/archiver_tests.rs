@@ -13,7 +13,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 async fn setup_app_state(db_name: &str) -> AppState {
     let ctx = TestContext::new(db_name).await;
-    let config = Config::new();
+    let config = Config::new().unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
 

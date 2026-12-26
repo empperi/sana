@@ -208,7 +208,7 @@ async fn wait_for_stream(jetstream: &async_nats::jetstream::Context, stream_name
 }
 
 async fn nats_context() -> (async_nats::Client, async_nats::jetstream::Context) {
-    let config = Config::new();
+    let config = Config::new().unwrap();
     let client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(client.clone());
     (client, jetstream)

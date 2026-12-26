@@ -17,7 +17,7 @@ use common::TestContext;
 #[tokio::test]
 async fn test_get_channels_unauthorized() {
     let ctx = TestContext::new("sana_test_api_unauth").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     
@@ -40,7 +40,7 @@ async fn test_get_channels_unauthorized() {
 #[tokio::test]
 async fn test_get_channels_authorized() {
     let ctx = TestContext::new("sana_test_api_auth").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     
@@ -83,7 +83,7 @@ async fn test_get_channels_authorized() {
 #[tokio::test]
 async fn test_search_unjoined_channels() {
     let ctx = TestContext::new("sana_test_api_search").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     
@@ -126,7 +126,7 @@ async fn test_search_unjoined_channels() {
 #[tokio::test]
 async fn test_join_channel_api() {
     let ctx = TestContext::new("sana_test_api_join").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     
@@ -175,7 +175,7 @@ async fn test_join_channel_api() {
 #[tokio::test]
 async fn test_create_channel_api() {
     let ctx = TestContext::new("sana_test_api_create").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     
@@ -222,7 +222,7 @@ async fn test_create_channel_api() {
 #[tokio::test]
 async fn test_health_endpoint() {
     let ctx = TestContext::new("sana_test_api_health").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
 
@@ -248,7 +248,7 @@ async fn test_health_endpoint() {
 async fn test_logout_then_replay_returns_401() {
     let ctx = TestContext::new("sana_test_logout_replay").await;
     common::seed_general_channel(&ctx.pool).await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();
@@ -313,7 +313,7 @@ async fn test_logout_then_replay_returns_401() {
 #[tokio::test]
 async fn test_expired_session_returns_401() {
     let ctx = TestContext::new("sana_test_expired_session_api").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();
@@ -350,7 +350,7 @@ async fn test_expired_session_returns_401() {
 async fn test_simultaneous_registration_same_username_has_one_conflict() {
     let ctx = TestContext::new("sana_test_simultaneous_registration").await;
     common::seed_general_channel(&ctx.pool).await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
@@ -420,7 +420,7 @@ async fn test_registration_rolls_back_when_session_creation_fails() {
     let ctx = TestContext::new("sana_test_registration_atomic_rollback").await;
     common::seed_general_channel(&ctx.pool).await;
     sqlx::query("DROP TABLE sessions").execute(&ctx.pool).await.unwrap();
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
@@ -466,7 +466,7 @@ async fn test_registration_rolls_back_when_session_creation_fails() {
 #[tokio::test]
 async fn test_registration_lookup_database_error_has_no_user_or_cookie() {
     let ctx = TestContext::new("sana_test_registration_lookup_error").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
@@ -513,7 +513,7 @@ async fn test_registration_lookup_database_error_has_no_user_or_cookie() {
 #[tokio::test]
 async fn test_me_database_error_returns_500() {
     let ctx = TestContext::new("sana_test_me_database_error").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();
@@ -546,7 +546,7 @@ async fn test_me_database_error_returns_500() {
 #[tokio::test]
 async fn test_user_session_and_ws_handler_database_errors_return_500() {
     let ctx = TestContext::new("sana_test_extractor_database_errors").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();
@@ -608,7 +608,7 @@ async fn test_user_session_and_ws_handler_database_errors_return_500() {
 async fn test_login_cookie_attributes() {
     let ctx = TestContext::new("sana_test_login_cookie_attr").await;
     common::seed_general_channel(&ctx.pool).await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();

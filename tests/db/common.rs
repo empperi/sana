@@ -12,7 +12,7 @@ impl TestContext {
     pub async fn new(db_name: &str) -> Self {
         let db_name = db_name.to_string();
         
-        let base_config = Config::load(None);
+        let base_config = Config::load(None).unwrap();
         let base_url = base_config.database_url;
         let admin_url = base_url.rsplit_once('/').map(|(base, _)| format!("{}/postgres", base)).unwrap_or(base_url.clone());
         let test_db_url = base_url.rsplit_once('/').map(|(base, _)| format!("{}/{}", base, db_name)).unwrap_or(format!("{}_{}", base_url, db_name));

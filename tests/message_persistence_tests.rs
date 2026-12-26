@@ -16,7 +16,7 @@ mod common;
 use common::{TestContext, create_test_user, create_test_channel, join_test_channel};
 
 async fn setup_app(ctx: &TestContext, key: Key) -> (axum::Router, AppState, String, String) {
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let stream_name = format!("test-stream-{}", Uuid::new_v4());

@@ -15,7 +15,7 @@ use uuid::Uuid;
 #[tokio::test]
 async fn test_subscribe_error_is_safe_and_can_be_retried() {
     let ctx = common::TestContext::new("sana_test_ws_subscribe_retry").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();

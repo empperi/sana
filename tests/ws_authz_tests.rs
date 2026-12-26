@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 #[tokio::test]
 async fn test_non_member_cannot_join_private_channel() {
     let ctx = TestContext::new("sana_test_private_join").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();
@@ -87,7 +87,7 @@ async fn test_search_unjoined_excludes_private_channels() {
 #[tokio::test]
 async fn test_process_and_publish_message_drops_foreign_attachments() {
     let ctx = TestContext::new("sana_test_foreign_attachment").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
 
@@ -159,7 +159,7 @@ async fn test_process_and_publish_message_drops_foreign_attachments() {
 #[tokio::test]
 async fn test_process_and_publish_message_attachment_retry_and_reuse() {
     let ctx = TestContext::new("sana_test_attachment_retry").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let state = AppState::new(nats_client.clone(), jetstream, ctx.pool.clone());
@@ -263,7 +263,7 @@ async fn test_process_and_publish_message_attachment_retry_and_reuse() {
 #[tokio::test]
 async fn test_ws_non_member_subscribe_and_send_error() {
     let ctx = TestContext::new("sana_test_ws_authz").await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let key = Key::generate();

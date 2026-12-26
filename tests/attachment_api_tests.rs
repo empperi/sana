@@ -13,7 +13,7 @@ mod common;
 use common::TestContext;
 
 async fn setup_app(ctx: &TestContext, max_size_bytes: Option<u64>) -> (axum::Router, Key, Config) {
-    let mut config = Config::load(None);
+    let mut config = Config::load(None).unwrap();
     if let Some(size) = max_size_bytes {
         config.max_attachment_size_bytes = size;
     }

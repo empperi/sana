@@ -77,7 +77,7 @@ async fn test_by_name_member_and_non_member() {
 
 async fn setup_app_state(db_name: &str) -> (TestContext, AppState) {
     let ctx = TestContext::new(db_name).await;
-    let config = Config::load(None);
+    let config = Config::load(None).unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let state = AppState::new(nats_client, jetstream, ctx.pool.clone());

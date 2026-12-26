@@ -21,33 +21,48 @@ three defects that cause data loss or unbounded growth:
 ### Stream retention limits
 
 - The `SANA` stream gets configurable limits: `stream_max_age_hours` (default **720** = 30 days) and
-  `stream_max_bytes` (default **8 GiB**), resolved through the existing `Config` precedence (env → config file →
-  default). Env names: `STREAM_MAX_AGE_HOURS`, `STREAM_MAX_BYTES`.
-- Because `get_or_create_stream` does not modify an existing stream, startup must also **update** the stream
-  config so limits apply to deployments whose stream already exists.
-- Constraint to preserve: the archiver resumes from `MAX(messages.seq)` in the DB. Its existing fallback (deliver
-  `All` when the DB seq predates the stream's first sequence) already tolerates trimmed history; verify this with
-  a test rather than assuming it.
+  `stream_max_bytes` (default **8 GiB**), resolved through the existing `Config` precedence (env → config
+  file → default). Env names: `STREAM_MAX_AGE_HOURS`, `STREAM_MAX_BYTES`.
+- Invalid, zero, or negative values must return a clear configuration error and stop startup; they must
+  not silently fall back to defaults. Hour values that overflow the JetStream duration are also rejected.
+- Stream configuration is built and applied in `src/logic/stream.rs` for creation and updates on every
+  path: startup, archiver recovery, and fan-out subscriber recovery.
+- For an existing stream, run the behind-database check first, read its current config, change only
+  `max_age` and `max_bytes`, and update it. Preserve `first_sequence` and all other settings; never delete
+  a stream.
+- Startup update errors are fatal. NATS error 10047 (`insufficient storage resources available`) must
+  produce an error naming `STREAM_MAX_BYTES` and instructing the operator to lower it or give NATS more
+  storage.
 
 ### Lagged-subscriber recovery
 
-- The forwarding task (`ws_logic::spawn_forwarding_task`) must distinguish `RecvError::Closed` (terminate) from
-  `RecvError::Lagged` (recover and continue). It must never end silently while the socket is alive.
-- Recovery: the task tracks the last stream `seq` it forwarded; on `Lagged` it back-fills from the in-memory
-  `MessageStore` (entries with `seq` greater than the last forwarded one), logs a warning, and resumes live
-  forwarding. (The store holds the most recent 100 entries per channel — the same size as the broadcast buffer —
-  so a single lag event is fully recoverable; deeper gaps are bounded by raising the buffer, below.)
-- The broadcast channel capacity is raised from 100 to **1024** (payloads are small strings; the memory cost is
-  trivial and it makes lag events rare).
-- Clients already deduplicate by message id, so overlap between back-fill and live delivery is harmless.
+- Do not use the old `MessageStore` back-fill. After `Lagged`, missed messages are the oldest ones,
+  while `MessageStore` holds only the newest 100, which remain in the broadcast buffer; back-fill
+  recovers nothing with either buffer size.
+- On `Lagged`, capture the stream's last sequence and replay the channel's subject from
+  `last_forwarded_seq + 1` through that captured sequence, then continue live. Skip live messages already
+  sent by the replay using their sequence numbers.
+- Track the sequence of every entry, including read markers; currently only chat messages carry one.
+  Initialize the cursor from the greatest sequence sent during initial history, or from
+  `last_seen_seq.unwrap_or(0)` if no history was sent. A lag before the first live message therefore
+  starts at that initial cursor + 1.
+- If the replay start is trimmed, replay from the first available sequence and log a warning. Sequence
+  gaps can be read markers, so do not claim certain message loss. If replay fails, log and surface an
+  STOMP `ERROR` when possible, then retry or recover; never stop silently while the socket is open.
+- `system.channels` needs separate recovery, such as resending the current channel list.
+
 
 ### Fan-out consumer gap-free restart
 
-- The fan-out subscriber (`logic/nats.rs`) records the last stream sequence it processed (shared atomic in
-  `AppState`). When the consumer is (re)created after the first time, it uses
-  `DeliverPolicy::ByStartSequence(last + 1)` instead of `New`, so no messages are skipped across consumer
-  restarts. First-ever creation keeps `New`.
-- Redelivered duplicates are acceptable: `MessageStore::add_entry` is idempotent by id and clients dedupe by id.
+- Before creating the first consumer, record the stream's last sequence and initialize the resume cursor
+  from it. Do not rely on `0 => New`, which loses messages if the consumer fails before processing its
+  first message. Resume with `ByStartSequence(last + 1)` using checked arithmetic; for an empty stream,
+  use its first sequence (or 1 when empty).
+- Advance the cursor for every received message with a valid stream sequence, including messages skipped
+  as invalid. Capture the sequence before early returns for invalid subjects, payloads, or processing
+  failures; do not advance only after successful processing.
+- Redelivered duplicates are acceptable: `MessageStore::add_entry` is idempotent by id and clients dedupe
+  by id.
 
 ### Index
 
@@ -55,20 +70,22 @@ three defects that cause data loss or unbounded growth:
 
 ## Acceptance criteria
 
-1. After startup against a NATS server whose `SANA` stream pre-exists with unlimited retention, the stream's
-   reported config shows the configured `max_age`/`max_bytes`.
-2. A subscriber whose broadcast receiver lags (force with a small test buffer) receives every message exactly
-   once (by id) and keeps receiving afterwards — verified by a unit/integration test.
-3. Simulated consumer restart (drop and recreate with the recorded sequence) delivers the messages published
-   during the gap.
-4. `EXPLAIN` on the history query uses the new index (manual check is fine; the migration itself must apply
-   cleanly on an existing database).
-5. Existing archiver, WS, and E2E test suites stay green (E2E runs 2 replicas — cross-instance delivery must be
-   unaffected).
+1. Invalid, zero, negative, and duration-overflowing retention settings stop startup with clear errors.
+2. Startup against a NATS server whose `SANA` stream pre-exists with unlimited retention applies the
+   configured `max_age`/`max_bytes` without losing `first_sequence`; recreated streams also have limits.
+3. NATS error 10047 produces the required `STREAM_MAX_BYTES` error text.
+4. A slow subscriber missing more than 100 messages receives every message id exactly once through
+   JetStream replay and continues receiving afterwards, including the defined edge cases.
+5. Simulated consumer restart, including failure before the first message and invalid messages, delivers
+   messages published during the gap without skipping the resume cursor.
+6. `EXPLAIN` on the history query uses the new index (manual check is fine; the migration itself must
+   apply cleanly on an existing database).
+7. Existing archiver, WS, and E2E test suites stay green (E2E runs 2 replicas — cross-instance delivery
+   must be unaffected).
 
 ## Out of scope
 
 - Moving read markers out of the SANA stream (scaling track).
-- Replacing `MessageStore` with JetStream replay (simplification track — note: that track will refactor the
-  Lagged recovery introduced here to use JetStream replay instead of the in-memory store).
+- Replacing the in-memory `MessageStore` with JetStream replay for initial history (simplification track);
+  lagged-subscriber recovery in this track uses JetStream replay directly.
 - Switching history ordering/pagination from `created_at` to `seq` (simplification track).

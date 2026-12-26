@@ -2,8 +2,9 @@
 
 ## Key Architecture Reference
 
-- **Stream setup:** `src/main.rs` creates the `SANA` stream (subjects `topic.>`) via `get_or_create_stream`.
-  `Config` lives in `src/config.rs` (env → config file → default via `get_value`).
+- **Stream setup:** `src/main.rs` calls `src/logic/stream.rs::ensure_stream`; stream creation and updates
+  live in `src/logic/stream.rs`. `Config` lives in `src/config.rs` (env → config file → default via
+  `get_value`).
 - **Fan-out consumer:** `src/logic/nats.rs::start_nats_subscriber` — outer retry loop, ordered pull consumer with
   `DeliverPolicy::New`, dispatches into `MessageStore` and per-channel `tokio::broadcast` senders held in
   `AppState.channels` (`src/state.rs`).
@@ -22,31 +23,46 @@
 
 ---
 
+## Current-code review (2026-12-26)
+
+- Stream creation is centralized in `src/logic/stream.rs`; every creation and recreation path must
+  apply the same validated retention limits.
+- Archiver deliver-policy selection is in `initialize_deliver_policy`.
+- Phase 2 uses JetStream replay rather than `MessageStore` back-fill. Phase 3 initializes its resume
+  cursor from the stream before creating the first consumer.
+
 ## Phase 1: Stream retention limits (B3)
 
 ### 1.1 Config values
-- [ ] Task: TDD in `tests/config_tests.rs`: add `stream_max_age_hours: u64` (default 720) and
-  `stream_max_bytes: i64` (default 8 GiB) to `Config`, parsed via the existing `get_value` + `parse` pattern
-  (see `max_attachment_size_bytes`).
+- [x] Task: TDD in `tests/config_tests.rs`: add `stream_max_age_hours: u64` (default 720) and
+  `stream_max_bytes: i64` (default 8 GiB) to `Config`, parsed via the existing `get_value` pattern.
+  Invalid, zero, or negative values must produce a clear configuration error and stop startup instead of
+  silently using the default. Reject hour values that overflow the JetStream duration.
 
-### 1.2 Apply limits at startup
-- [ ] Task: Extract the stream-config construction in `src/main.rs` into a small pure function (e.g. in a new
-  `src/logic/stream_setup.rs` or `nats_util.rs`) that maps `&Config` → `jetstream::stream::Config` with
-  `max_age` (from hours) and `max_bytes` set. Unit-test the mapping (a pure function — no NATS needed).
-- [ ] Task: In `src/main.rs`, after `get_or_create_stream`, call `jetstream.update_stream(&config)` so
-  pre-existing streams adopt the limits. Treat an update error as fatal at startup (same `context(...)` style as
-  the surrounding code). Note: `get_or_create_stream` + unconditional `update_stream` is simpler than comparing
-  configs — updating to identical values is a no-op on the server.
-- [ ] Task: Integration test (pattern of `tests/nats_consumer_tests.rs`, use a uniquely-named test stream, not
-  `SANA`): create a stream without limits, run the setup function, assert the fetched stream info shows the
-  configured `max_age`/`max_bytes`.
+### 1.2 Apply limits at startup and recreation
+- [ ] Task: Build the JetStream stream config in `src/logic/stream.rs` from the validated retention
+  settings. Use it for both creation and updates in `ensure_stream_with_subjects`; do not add a separate
+  setup function in `main.rs`.
+- [ ] Task: For an existing stream, run the behind-database check first, read its current config, change
+  only `max_age` and `max_bytes`, and call `update_stream`. Preserve `first_sequence` and every other
+  setting; never delete a stream.
+- [ ] Task: Pass the same limits through `main.rs`, archiver stream recovery, and fan-out subscriber
+  stream recovery so every path uses them.
+- [ ] Task: Treat update errors as fatal at startup. For NATS error 10047 (`insufficient storage
+  resources available`), the error must name `STREAM_MAX_BYTES` and say to lower it or give NATS more
+  storage.
+- [ ] Task: Add integration tests with unique stream names for applying limits to an existing stream
+  without losing `first_sequence`, a recreated stream receiving the limits, and the 10047 error text.
 
 ### 1.3 Archiver trim tolerance
-- [ ] Task: Add a test to `tests/archiver_tests.rs` asserting the deliver-policy decision when the DB max seq is
-  *older* than the stream's first sequence (the trimmed case) resolves to `DeliverPolicy::All`. The decision
-  logic is currently inline in `archiver::start_with_durable` — extract it into a pure function
-  `choose_deliver_policy(first_stream_seq, last_db_seq) -> DeliverPolicy` so this is a plain unit test, and have
-  `start_with_durable` call it.
+- [ ] Task: Add a test to `tests/archiver_tests.rs` asserting the deliver-policy decision when the DB max
+  seq is *older* than the stream's first sequence (the trimmed case) resolves to `DeliverPolicy::All`.
+  Extract the decision from `archiver::initialize_deliver_policy` into a pure function
+  `choose_deliver_policy(first_stream_seq, last_db_seq) -> DeliverPolicy` and have that function call it.
+- [ ] Task: When the stream's first sequence is past database max + 1, log a warning that unarchived
+  messages may have been removed by the retention limits. Sequence gaps can also be read markers, so do
+  not claim that messages were certainly lost. Add a pure test for the warning condition and use checked
+  arithmetic for `database max + 1`.
 
 ### 1.4 Conductor — User Manual Verification 'Phase 1'
 - [ ] Task: Conductor — User Manual Verification 'Phase 1' (Protocol in workflow.md). Include a manual check:
@@ -54,48 +70,52 @@
 
 ---
 
-## Phase 2: Lagged-subscriber recovery (B5)
+## Phase 2: Lagged-subscriber recovery via JetStream replay (B5)
 
-### 2.1 Extract and test the back-fill decision
-- [ ] Task: TDD in `tests/ws_logic_tests.rs`: a pure function that, given the entries currently in the
-  `MessageStore` for a channel and the last forwarded seq, returns the entries to back-fill (those with
-  `Some(seq) > last_forwarded`, in seq order; entries without seq are skipped). Write the tests first, then the
-  function in `ws_logic.rs`.
+### 2.1 Replace MessageStore back-fill
+- [ ] Task: Do not implement the old `MessageStore` back-fill. After `Lagged`, the missed messages are
+  the oldest ones, while `MessageStore` holds only the newest 100, which are still in the broadcast
+  buffer. The old back-fill therefore recovers nothing with a buffer of 100 or 1024.
+- [ ] Task: On `Lagged`, capture the stream's last sequence at that moment and replay the channel's
+  subject from `last_forwarded_seq + 1` through the captured last sequence. Then continue live forwarding.
+  Skip live messages that the replay already sent, using their sequence numbers; do not skip later live
+  messages.
+- [ ] Task: Track the stream sequence of every entry, including read markers. Today only chat messages
+  carry one. Initialize the cursor from the greatest sequence sent during initial history, or from
+  `last_seen_seq.unwrap_or(0)` when no history was sent. Thus a subscriber that lags before its first live
+  message replays from that initial cursor + 1.
+- [ ] Task: If the replay start has already been trimmed, replay from the stream's first available
+  sequence and log a warning; do not claim that messages were certainly lost because read markers can
+  also create gaps. If replay fails, log and surface an STOMP `ERROR` when possible, then retry or
+  recover without silently stopping the task while the socket is open. Only `Closed` or a socket send
+  failure may terminate it.
+- [ ] Task: Give `system.channels` its own recovery, for example resending the current channel list on
+  `Lagged` or replay failure, and then continue live forwarding.
 
-### 2.2 Rework the forwarding loop
-- [ ] Task: Change `spawn_forwarding_task` to take `&AppState` (it needs the `MessageStore`) and to loop on
-  `rx.recv().await` matching three cases: `Ok(msg)` → parse (it already parses for the seq header), remember the
-  seq, forward; `Err(Lagged(n))` → `tracing::warn!`, back-fill via the Phase 2.1 function (formatting frames the
-  same way as normal forwarding), continue; `Err(Closed)` → break. Update the call sites
-  (`handle_subscribe`, `handle_system_subscribe` — the system channel has no seqs, so back-fill yields nothing
-  there, which is fine).
-- [ ] Task: Integration-style test: create a broadcast channel with a deliberately tiny capacity, a populated
-  `MessageStore`, send more messages than the capacity while the consumer is slow, and assert the mpsc receiver
-  ends up with every message id exactly once and the task is still alive (send one more message and see it
-  arrive).
+### 2.2 Verification
+- [ ] Task: Add an integration-style test with a slow subscriber that misses more than 100 messages and
+  still receives every message id exactly once, including messages after the replay. Cover a lag before
+  the first live message, a trimmed replay start, replay failure, and `system.channels` recovery.
 
-### 2.3 Raise broadcast capacity
-- [ ] Task: Introduce a `const BROADCAST_CAPACITY: usize = 1024;` (e.g. in `state.rs`, re-used by
-  `ws_logic::get_or_create_broadcast_channel`) and replace the three hard-coded `100`s.
-
-### 2.4 Conductor — User Manual Verification 'Phase 2'
+### 2.3 Conductor — User Manual Verification 'Phase 2'
 - [ ] Task: Conductor — User Manual Verification 'Phase 2' (Protocol in workflow.md).
-
----
 
 ## Phase 3: Gap-free fan-out consumer restart (B7)
 
-### 3.1 Track the last processed sequence
-- [ ] Task: Add `last_fanout_seq: Arc<AtomicU64>` to `AppState` (0 = nothing processed yet). In
-  `logic/nats.rs::handle_nats_message`, store each message's `stream_sequence` after processing.
+### 3.1 Initialize and advance the resume cursor
+- [ ] Task: Before creating the first consumer, read the stream's last sequence and initialize the
+  fan-out resume cursor from it. Do not use `0 => New` as a substitute: a consumer failure before the
+  first processed message would still lose messages. Use `ByStartSequence(last + 1)` when resuming,
+  with checked arithmetic. For an empty stream, use its first sequence (or 1 when empty) so messages
+  published between capture and consumer creation are not skipped.
+- [ ] Task: Advance the cursor for every received message with a valid stream sequence, including
+  messages skipped as invalid. Capture the sequence before returning early for an invalid subject,
+  payload, or other processing failure; do not advance only after successful processing.
 
-### 3.2 Restart from the recorded sequence
-- [ ] Task: Extract a pure function `fanout_deliver_policy(last_seq: u64) -> DeliverPolicy` (`New` when 0,
-  `ByStartSequence { start_sequence: last_seq + 1 }` otherwise) with unit tests, and use it where
-  `start_nats_subscriber` builds the `OrderedConfig`.
-- [ ] Task: Integration test (pattern of `tests/nats_consumer_tests.rs`): publish, process, record seq; publish
-  two more messages *without* a consumer; recreate the consumer with the recorded seq and assert both gap
-  messages are delivered. Duplicates are acceptable — assert on set membership by id, not counts.
+### 3.2 Consumer policy and verification
+- [ ] Task: Extract a pure `fanout_deliver_policy` helper and use it whenever the ordered consumer is
+  built. Add tests for failure before the first message, messages published during a consumer gap, and
+  invalid messages that must still advance the cursor. Duplicates are acceptable; assert on message IDs.
 
 ### 3.3 Conductor — User Manual Verification 'Phase 3'
 - [ ] Task: Conductor — User Manual Verification 'Phase 3' (Protocol in workflow.md).

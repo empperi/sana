@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Starting Sana backend...");
 
-    let config = Config::new();
+    let config = Config::new().context("Failed to load configuration")?;
 
     // Connect to NATS
     tracing::info!("Connecting to NATS at {}...", config.nats_url);

@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
@@ -9,25 +10,22 @@ pub struct Config {
     pub cors_origin: String,
     pub attachment_storage_dir: String,
     pub max_attachment_size_bytes: u64,
+    pub stream_max_age_hours: u64,
+    pub stream_max_bytes: i64,
     pub cookie_secure: bool,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl Config {
     /// Creates a new Config by loading from defaults, then an optional config file, then environment variables.
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self> {
         let args: Vec<String> = env::args().collect();
         let config_path = args.get(1).map(|s| s.as_str());
         Self::load(config_path)
     }
 
     /// Loads configuration with specific precedence.
-    pub fn load(config_path: Option<&str>) -> Self {
+    pub fn load(config_path: Option<&str>) -> Result<Self> {
         let config_file = config_path
             .and_then(|path| fs::read_to_string(path).ok())
             .and_then(|content| serde_json::from_str::<Value>(&content).ok());
@@ -39,6 +37,12 @@ impl Config {
         let max_attachment_size_bytes = Self::get_value("max_attachment_size_bytes", "52428800", &config_file)
             .parse::<u64>()
             .unwrap_or(52428800);
+        let stream_max_age_hours = Self::parse_stream_max_age_hours(
+            Self::get_value("stream_max_age_hours", "720", &config_file),
+        )?;
+        let stream_max_bytes = Self::parse_stream_max_bytes(
+            Self::get_value("stream_max_bytes", "8589934592", &config_file),
+        )?;
         let cookie_secure = Self::get_value("cookie_secure", "false", &config_file)
             .parse::<bool>()
             .unwrap_or(false);
@@ -55,14 +59,39 @@ impl Config {
             Self::init_database_url(&config_file)
         };
 
-        Self {
+        Ok(Self {
             nats_url,
             database_url,
             cors_origin,
             attachment_storage_dir,
             max_attachment_size_bytes,
+            stream_max_age_hours,
+            stream_max_bytes,
             cookie_secure,
+        })
+    }
+
+    fn parse_stream_max_age_hours(value: String) -> Result<u64> {
+        let hours = value.parse::<u64>().map_err(|_| {
+            anyhow!("STREAM_MAX_AGE_HOURS must be a positive integer, got '{value}'")
+        })?;
+        if hours == 0 {
+            return Err(anyhow!("STREAM_MAX_AGE_HOURS must be greater than zero"));
         }
+        hours
+            .checked_mul(3600)
+            .ok_or_else(|| anyhow!("STREAM_MAX_AGE_HOURS overflows the JetStream duration"))?;
+        Ok(hours)
+    }
+
+    fn parse_stream_max_bytes(value: String) -> Result<i64> {
+        let bytes = value.parse::<i64>().map_err(|_| {
+            anyhow!("STREAM_MAX_BYTES must be a positive integer, got '{value}'")
+        })?;
+        if bytes <= 0 {
+            return Err(anyhow!("STREAM_MAX_BYTES must be greater than zero"));
+        }
+        Ok(bytes)
     }
 
     fn init_database_url(config_file: &Option<Value>) -> String {
