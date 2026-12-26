@@ -27,6 +27,42 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+/// Truncates a filename to 255 bytes without splitting a UTF-8 character.
+/// When an extension is present, it is preserved whenever it fits.
+pub fn truncate_filename(filename: &str) -> String {
+    if filename.len() <= 255 {
+        return filename.to_string();
+    }
+
+    let (stem, extension) = filename.rsplit_once('.').unwrap_or((filename, ""));
+    if stem.is_empty() || extension.is_empty() {
+        return truncate_utf8(filename, 255).to_string();
+    }
+
+    let extension = format!(".{}", extension);
+    if extension.len() >= 255 {
+        return truncate_utf8(filename, 255).to_string();
+    }
+
+    let stem = truncate_utf8(stem, 255 - extension.len());
+    if stem.is_empty() {
+        return truncate_utf8(filename, 255).to_string();
+    }
+    format!("{}{}", stem, extension)
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 pub async fn upload_attachment(
     pool: &PgPool,
     config: &Config,
@@ -63,11 +99,7 @@ pub async fn upload_attachment(
         .map(|s| s.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     
-    let sanitized_filename = if sanitized_filename.len() > 255 {
-        sanitized_filename[..255].to_string()
-    } else {
-        sanitized_filename
-    };
+    let sanitized_filename = truncate_filename(&sanitized_filename);
 
     // 4. Generate stored filename
     let path_for_ext = PathBuf::from(&sanitized_filename);

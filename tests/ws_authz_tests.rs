@@ -157,6 +157,110 @@ async fn test_process_and_publish_message_drops_foreign_attachments() {
 }
 
 #[tokio::test]
+async fn test_process_and_publish_message_attachment_retry_and_reuse() {
+    let ctx = TestContext::new("sana_test_attachment_retry").await;
+    let config = Config::load(None);
+    let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
+    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let state = AppState::new(nats_client.clone(), jetstream, ctx.pool.clone());
+    let user = create_test_user(&ctx.pool, "retry_user").await;
+    let channel_name = format!("attach_retry_{}", Uuid::new_v4());
+    let channel = common::create_test_channel(&ctx.pool, &channel_name).await;
+    state.load_channels_from_db().await.unwrap();
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let meta = sana::db::attachments::insert_attachment(
+        &mut tx,
+        "shared.txt",
+        "stored.txt",
+        10,
+        "text/plain",
+        user.id,
+    )
+    .await
+    .unwrap();
+    let linked_message_id = Uuid::new_v4();
+    let linked_message = sana::messages::ChatMessage {
+        id: linked_message_id,
+        channel_id: channel.id,
+        user_id: user.id,
+        user: user.username.clone(),
+        timestamp: Utc::now(),
+        message: "original message".to_string(),
+        seq: Some(1),
+        msg_type: sana::messages::MessageType::Chat,
+        attachments: vec![],
+    };
+    sana::db::messages::insert_message(&mut tx, 1, &linked_message).await.unwrap();
+    let rejected = sana::db::attachments::link_attachments_to_message(
+        &mut tx,
+        &[meta.id],
+        linked_message_id,
+        user.id,
+    )
+    .await
+    .unwrap();
+    assert!(rejected.is_empty());
+    tx.commit().await.unwrap();
+
+    let subject_str = format!("topic.{}", sana::nats_util::encode(&channel.name));
+    let mut sub = nats_client.subscribe(subject_str.clone()).await.unwrap();
+    let payload = serde_json::json!({
+        "message": "attachment retry",
+        "attachment_ids": [meta.id]
+    })
+    .to_string();
+
+    let new_message_id = Uuid::new_v4();
+    sana::logic::ws_logic::process_and_publish_message(
+        subject_str.clone(),
+        payload.clone(),
+        Some(new_message_id.to_string()),
+        user.id,
+        &user.username,
+        &channel.name,
+        &state,
+    )
+    .await
+    .unwrap();
+    let msg = tokio::time::timeout(tokio::time::Duration::from_secs(2), sub.next())
+        .await
+        .expect("Timeout waiting for new-message NATS entry")
+        .expect("NATS stream ended");
+    let entry: ChannelEntry = serde_json::from_slice(&msg.payload).unwrap();
+    let ChannelEntry::Message(chat_msg) = entry else {
+        panic!("Expected ChannelEntry::Message");
+    };
+    assert_eq!(chat_msg.id, new_message_id);
+    assert!(chat_msg.attachments.is_empty(), "Foreign message reuse must not leak attachment");
+
+    for _ in 0..2 {
+        sana::logic::ws_logic::process_and_publish_message(
+            subject_str.clone(),
+            payload.clone(),
+            Some(linked_message_id.to_string()),
+            user.id,
+            &user.username,
+            &channel.name,
+            &state,
+        )
+        .await
+        .unwrap();
+        let msg = tokio::time::timeout(tokio::time::Duration::from_secs(2), sub.next())
+            .await
+            .expect("Timeout waiting for retry NATS entry")
+            .expect("NATS stream ended");
+        let entry: ChannelEntry = serde_json::from_slice(&msg.payload).unwrap();
+        let ChannelEntry::Message(chat_msg) = entry else {
+            panic!("Expected ChannelEntry::Message");
+        };
+        assert_eq!(chat_msg.id, linked_message_id);
+        assert_eq!(chat_msg.attachments.len(), 1);
+        assert_eq!(chat_msg.attachments[0].id, meta.id);
+    }
+}
+
+#[tokio::test]
 async fn test_ws_non_member_subscribe_and_send_error() {
     let ctx = TestContext::new("sana_test_ws_authz").await;
     let config = Config::load(None);

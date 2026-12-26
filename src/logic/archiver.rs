@@ -216,8 +216,21 @@ async fn archive_chat_message(
     // Link attachments if present
     if !chat_msg.attachments.is_empty() {
         let attachment_ids: Vec<Uuid> = chat_msg.attachments.iter().map(|a| a.id).collect();
-        crate::db::attachments::link_attachments_to_message(&mut tx, &attachment_ids, chat_msg.id, chat_msg.user_id).await
-            .map_err(|e| format!("Failed to link attachments: {}", e))?;
+        let rejected = crate::db::attachments::link_attachments_to_message(
+            &mut tx,
+            &attachment_ids,
+            chat_msg.id,
+            chat_msg.user_id,
+        )
+        .await
+        .map_err(|e| format!("Failed to link attachments: {}", e))?;
+        for attachment_id in rejected {
+            tracing::warn!(
+                "Archiver: Attachment {} was not linked to message {}; skipping it",
+                attachment_id,
+                chat_msg.id
+            );
+        }
     }
 
     tx.commit().await

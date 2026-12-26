@@ -9,6 +9,7 @@ use tower::ServiceExt;
 use serde_json::Value;
 use axum_extra::extract::cookie::Key;
 use uuid::Uuid;
+use futures::StreamExt;
 
 #[path = "db/common.rs"]
 mod common;
@@ -103,4 +104,49 @@ async fn test_message_persistence_to_db() {
     
     assert!(messages.as_array().unwrap().iter().any(|m| m["message"] == "Persistent Message"), 
             "REST API should return the persistent message");
+}
+
+#[tokio::test]
+async fn test_attachment_lookup_database_error_aborts_persistence() {
+    let ctx = TestContext::new("persistence_lookup_error").await;
+    let user = create_test_user(&ctx.pool, "p_error_user").await;
+    let channel = create_test_channel(&ctx.pool, "p_error_chan").await;
+    join_test_channel(&ctx.pool, user.id, channel.id).await;
+    let (_app, state) = setup_app(&ctx, Key::generate()).await;
+    state.load_channels_from_db().await.unwrap();
+
+    sqlx::query("DROP TABLE attachments")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let body = serde_json::json!({
+        "message": "must not persist",
+        "attachment_ids": [Uuid::new_v4()],
+    })
+    .to_string();
+    let subject = format!("topic.{}", sana::nats_util::encode(&channel.name));
+    let mut sub = state.nats_client.subscribe(subject.clone()).await.unwrap();
+    let result = sana::logic::ws_logic::process_and_publish_message(
+        subject,
+        body,
+        None,
+        user.id,
+        &user.username,
+        &channel.name,
+        &state,
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(sana::logic::ws_logic::WsError::DatabaseError(_))
+    ));
+    let message_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE channel_id = $1")
+        .bind(channel.id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(message_count, 0);
+    let published = tokio::time::timeout(tokio::time::Duration::from_millis(250), sub.next()).await;
+    assert!(published.is_err(), "Database lookup failure must not publish to NATS");
 }

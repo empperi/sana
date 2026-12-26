@@ -2,7 +2,7 @@ use crate::state::AppState;
 use crate::stomp::StompCommand;
 use bytes::Bytes;
 use uuid::Uuid;
-use crate::messages::{ChatMessage, ChannelEntry};
+use crate::messages::{AttachmentMeta, ChatMessage, ChannelEntry};
 
 #[derive(Debug, PartialEq)]
 pub enum WsAction {
@@ -273,6 +273,13 @@ struct SendMessagePayload {
     attachment_ids: Option<Vec<Uuid>>,
 }
 
+/// Preserves missing/foreign IDs as `None` while surfacing database failures.
+pub fn attachment_lookup_result(
+    result: Result<Option<AttachmentMeta>, sqlx::Error>,
+) -> Result<Option<AttachmentMeta>, WsError> {
+    result.map_err(|error| WsError::DatabaseError(error.to_string()))
+}
+
 pub async fn process_and_publish_message(
     subject: String, 
     body: String, 
@@ -296,7 +303,14 @@ pub async fn process_and_publish_message(
                 
                 // Fetch metas for these IDs (read-only, ensuring uploader matches sender)
                 for att_id in ids {
-                    if let Ok(Some(meta)) = crate::db::attachments::get_attachment_by_id_and_uploader(&mut tx, att_id, user_id).await {
+                    let lookup = crate::db::attachments::get_attachment_by_id_and_uploader(
+                        &mut tx,
+                        att_id,
+                        user_id,
+                        id,
+                    )
+                    .await;
+                    if let Some(meta) = attachment_lookup_result(lookup)? {
                         metas.push(meta);
                     }
                 }

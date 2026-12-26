@@ -13,20 +13,20 @@
 
 ## Phase 1 — Attachment safety and idempotent linking
 
-- [ ] **TDD: UTF-8-safe filename truncation.** Add tests first in
+- [x] **TDD: UTF-8-safe filename truncation.** Add tests first in
   `tests/attachment_filename_tests.rs` for ASCII names, the 255-byte boundary, a multi-byte character crossing
   the boundary, and extension preservation. Replace byte-index slicing in `src/logic/attachments.rs`
   (`upload_attachment`) with a pure UTF-8-safe truncation helper. The limit is 255 bytes; truncation must never
   panic or produce invalid UTF-8.
-- [ ] **TDD: safe download headers.** Add tests first in `tests/attachment_headers_tests.rs` for non-ASCII names,
+- [x] **TDD: safe download headers.** Add tests first in `tests/attachment_headers_tests.rs` for non-ASCII names,
   quotes, carriage returns, and newlines. Update `src/attachments.rs` (`download_attachment`) to emit an ASCII
   fallback `filename` plus an RFC 5987 `filename*=UTF-8''...` parameter. Reject or safely escape header-delimiter
   characters so `HeaderValue::try_from` cannot produce HTTP 500 or header injection.
-- [ ] **TDD: attachment lookup error propagation.** Add tests first in `tests/attachment_api_tests.rs` and
+- [x] **TDD: attachment lookup error propagation.** Add tests first in `tests/attachment_api_tests.rs` and
   `tests/message_persistence_tests.rs` for database errors versus missing/foreign IDs. Update
   `src/logic/ws_logic.rs` (`process_and_publish_message`) so database errors abort the send and no message is
   persisted with missing attachments; preserve the existing authorization policy for missing/foreign IDs.
-- [ ] **TDD: idempotent attachment selection and linking.** Add tests first in `tests/db/attachments_tests.rs`
+- [x] **TDD: idempotent attachment selection and linking.** Add tests first in `tests/db/attachments_tests.rs`
   and `tests/attachment_api_tests.rs` for same-message retries, different-message reuse, and concurrent attempts,
   matching the existing filter/skip authorization policy (`tests/ws_authz_tests.rs:127-160`,
   `tests/db/attachments_tests.rs:105-115`). Update `src/db/attachments.rs` (`get_attachment_by_id_and_uploader`,
@@ -42,7 +42,7 @@
   concurrent race leaves an attachment claimed by another message, log a warning for the rejected attachment ID(s)
   and still commit the message so it neither loops forever (if retried as transient) nor drops an already-broadcast
   message (if acked as permanent).
-- [ ] Conductor — User Manual Verification 'Phase 1' (Protocol in workflow.md): upload and download non-ASCII and
+- [x] Conductor — User Manual Verification 'Phase 1' (Protocol in workflow.md): upload and download non-ASCII and
   delimiter-containing filenames; retry a send with the same `message_id`; attempt to reuse the attachment for
   another message; simulate a lookup database failure and confirm the send aborts without persistence. Run the
   focused attachment tests.
