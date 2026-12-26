@@ -244,11 +244,13 @@ impl WebSocketService {
                             stopped = true;
                             break;
                         }
-                        out_msg = rx.next() => {
-                            if let Some(text) = out_msg {
-                                outgoing_buffer_clone.borrow_mut().push(text);
+                            out_msg = rx.next() => {
+                                if let Some(text) = out_msg {
+                                    if !text.starts_with("SUBSCRIBE") {
+                                        outgoing_buffer_clone.borrow_mut().push(text);
+                                    }
+                                }
                             }
-                        }
                     }
                 }
                 if stopped { break; }
@@ -528,7 +530,11 @@ impl WebSocketService {
     }
 
     fn restore_outgoing_frames(buffer: &mut Vec<String>, frames: Vec<String>) {
-        let mut restored = frames;
+        buffer.retain(|frame| !frame.starts_with("SUBSCRIBE"));
+        let mut restored: Vec<String> = frames
+            .into_iter()
+            .filter(|frame| !frame.starts_with("SUBSCRIBE"))
+            .collect();
         restored.append(buffer);
         *buffer = restored;
     }

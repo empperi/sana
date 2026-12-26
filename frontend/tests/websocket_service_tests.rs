@@ -210,6 +210,24 @@ async fn test_flush_outgoing_buffer_restores_failed_and_unsent_frames() {
     assert_eq!(buffer.borrow().as_slice(), ["msg2", "msg3"]);
 }
 
+#[tokio::test]
+async fn test_failed_flush_does_not_restore_subscribe_frames() {
+    let messages = Rc::new(RefCell::new(Vec::new()));
+    let buffer = Rc::new(RefCell::new(vec![
+        "SUBSCRIBE\ndestination:/topic/general\n\n\0".to_string(),
+        "msg2".to_string(),
+    ]));
+    let mut sink = MockSink {
+        messages: messages.clone(),
+        fail_on: Some(1),
+    };
+
+    let result = WebSocketService::flush_outgoing_buffer(&mut sink, buffer.clone()).await;
+
+    assert!(result.is_err());
+    assert_eq!(buffer.borrow().as_slice(), ["msg2"]);
+}
+
 #[test]
 fn test_closed_send_channel_rejects_send_immediately() {
     let (mut tx, _rx) = futures::channel::mpsc::channel(1);
