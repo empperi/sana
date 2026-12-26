@@ -1,4 +1,3 @@
-use std::time::Duration;
 use anyhow::anyhow;
 use async_nats::jetstream::{
     context::{CreateStreamError, CreateStreamErrorKind, GetStreamError, GetStreamErrorKind},
@@ -142,17 +141,11 @@ fn with_retention_limits(
     mut stream_config: StreamConfig,
     config: &AppConfig,
 ) -> anyhow::Result<StreamConfig> {
-    if config.stream_max_age_hours == 0 {
-        return Err(anyhow!("STREAM_MAX_AGE_HOURS must be greater than zero"));
-    }
+    let max_age = AppConfig::stream_max_age_duration(config.stream_max_age_hours)?;
     if config.stream_max_bytes <= 0 {
         return Err(anyhow!("STREAM_MAX_BYTES must be greater than zero"));
     }
-    let seconds = config
-        .stream_max_age_hours
-        .checked_mul(3600)
-        .ok_or_else(|| anyhow!("STREAM_MAX_AGE_HOURS overflows the JetStream duration"))?;
-    stream_config.max_age = Duration::from_secs(seconds);
+    stream_config.max_age = max_age;
     stream_config.max_bytes = config.stream_max_bytes;
     Ok(stream_config)
 }

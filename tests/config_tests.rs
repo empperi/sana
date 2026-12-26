@@ -43,6 +43,20 @@ fn test_stream_age_duration_overflow_is_rejected() {
     env::remove_var("STREAM_MAX_AGE_HOURS");
 }
 #[test]
+fn test_stream_age_nanosecond_overflow_is_rejected() {
+    let _lock = get_env_mutex().lock().unwrap();
+    env::remove_var("STREAM_MAX_AGE_HOURS");
+    env::remove_var("STREAM_MAX_BYTES");
+    let hours = i64::MAX as u64 / 1_000_000_000 / 3600 + 1;
+    env::set_var("STREAM_MAX_AGE_HOURS", hours.to_string());
+
+    let error = Config::load(None).unwrap_err();
+    assert!(error.to_string().contains("STREAM_MAX_AGE_HOURS"));
+    assert!(error.to_string().contains("overflow"));
+    env::remove_var("STREAM_MAX_AGE_HOURS");
+}
+
+#[test]
 fn test_stream_retention_defaults() {
     let _lock = get_env_mutex().lock().unwrap();
     env::remove_var("STREAM_MAX_AGE_HOURS");

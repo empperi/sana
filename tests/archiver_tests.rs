@@ -11,6 +11,33 @@ use chrono::Utc;
 use crate::db::common::TestContext;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+#[test]
+fn test_choose_deliver_policy_and_trim_warning() {
+    let trimmed = archiver::choose_deliver_policy(177, Some(175)).unwrap();
+    assert_eq!(
+        trimmed.policy,
+        async_nats::jetstream::consumer::DeliverPolicy::All
+    );
+    assert!(trimmed.may_have_trimmed_unarchived_messages);
+
+    let contiguous = archiver::choose_deliver_policy(176, Some(175)).unwrap();
+    assert_eq!(
+        contiguous.policy,
+        async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
+            start_sequence: 176
+        }
+    );
+    assert!(!contiguous.may_have_trimmed_unarchived_messages);
+
+    let no_database_messages = archiver::choose_deliver_policy(2, None).unwrap();
+    assert_eq!(
+        no_database_messages.policy,
+        async_nats::jetstream::consumer::DeliverPolicy::All
+    );
+    assert!(no_database_messages.may_have_trimmed_unarchived_messages);
+    assert!(archiver::choose_deliver_policy(1, Some(u64::MAX)).is_err());
+}
+
 async fn setup_app_state(db_name: &str) -> AppState {
     let ctx = TestContext::new(db_name).await;
     let config = Config::new().unwrap();

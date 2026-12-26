@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::time::Duration;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
@@ -71,16 +72,28 @@ impl Config {
         })
     }
 
+    /// Converts hours to the signed-nanosecond duration representation used by JetStream.
+    pub fn stream_max_age_duration(hours: u64) -> Result<Duration> {
+        if hours == 0 {
+            return Err(anyhow!("STREAM_MAX_AGE_HOURS must be greater than zero"));
+        }
+        let seconds = hours
+            .checked_mul(3600)
+            .ok_or_else(|| anyhow!("STREAM_MAX_AGE_HOURS overflows the JetStream duration"))?;
+        let nanoseconds = seconds
+            .checked_mul(1_000_000_000)
+            .ok_or_else(|| anyhow!("STREAM_MAX_AGE_HOURS overflows the JetStream duration"))?;
+        if nanoseconds > i64::MAX as u64 {
+            return Err(anyhow!("STREAM_MAX_AGE_HOURS overflows the JetStream duration"));
+        }
+        Ok(Duration::from_secs(seconds))
+    }
+
     fn parse_stream_max_age_hours(value: String) -> Result<u64> {
         let hours = value.parse::<u64>().map_err(|_| {
             anyhow!("STREAM_MAX_AGE_HOURS must be a positive integer, got '{value}'")
         })?;
-        if hours == 0 {
-            return Err(anyhow!("STREAM_MAX_AGE_HOURS must be greater than zero"));
-        }
-        hours
-            .checked_mul(3600)
-            .ok_or_else(|| anyhow!("STREAM_MAX_AGE_HOURS overflows the JetStream duration"))?;
+        Self::stream_max_age_duration(hours)?;
         Ok(hours)
     }
 

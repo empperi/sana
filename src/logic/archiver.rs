@@ -1,5 +1,6 @@
 use futures::StreamExt;
 use async_nats::jetstream::AckKind;
+use async_nats::jetstream::consumer::DeliverPolicy;
 use crate::state::AppState;
 use crate::messages::ChatMessage;
 use uuid::Uuid;
@@ -141,6 +142,37 @@ pub async fn start_with_durable(
     .await;
 }
 
+/// The delivery policy and whether retention may have removed unarchived history.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeliverPolicyDecision {
+    pub policy: DeliverPolicy,
+    pub may_have_trimmed_unarchived_messages: bool,
+}
+
+/// Chooses the archiver delivery policy using checked database sequence arithmetic.
+pub fn choose_deliver_policy(
+    first_stream_seq: u64,
+    last_db_seq: Option<u64>,
+) -> anyhow::Result<DeliverPolicyDecision> {
+    let next_db_seq = match last_db_seq {
+        Some(db_seq) => db_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("database sequence overflow"))?,
+        None => 1,
+    };
+    let may_have_trimmed = first_stream_seq > next_db_seq;
+    let policy = match last_db_seq {
+        Some(_) if next_db_seq >= first_stream_seq => DeliverPolicy::ByStartSequence {
+            start_sequence: next_db_seq,
+        },
+        _ => DeliverPolicy::All,
+    };
+    Ok(DeliverPolicyDecision {
+        policy,
+        may_have_trimmed_unarchived_messages: may_have_trimmed,
+    })
+}
+
 async fn initialize_deliver_policy(
     state: &AppState,
     stream_name: &str,
@@ -163,21 +195,15 @@ async fn initialize_deliver_policy(
     let last_db_seq = crate::db::messages::get_max_seq(&mut tx).await?;
     tx.commit().await?;
 
-    match last_db_seq {
-        Some(db_seq) => {
-            let next_seq = db_seq
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("database sequence overflow"))?;
-            if next_seq >= first_stream_seq {
-                Ok(async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
-                    start_sequence: next_seq,
-                })
-            } else {
-                Ok(async_nats::jetstream::consumer::DeliverPolicy::All)
-            }
-        }
-        None => Ok(async_nats::jetstream::consumer::DeliverPolicy::All),
+    let decision = choose_deliver_policy(first_stream_seq, last_db_seq)?;
+    if decision.may_have_trimmed_unarchived_messages {
+        tracing::warn!(
+            "Archiver: stream first sequence {first_stream_seq} is past database max + 1; \
+             unarchived messages may have been removed by retention limits; \
+             sequence gaps can also be read markers"
+        );
     }
+    Ok(decision.policy)
 }
 
 pub async fn start_with_durable_and_stream(

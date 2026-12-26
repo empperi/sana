@@ -55,11 +55,11 @@
   without losing `first_sequence`, a recreated stream receiving the limits, and the 10047 error text.
 
 ### 1.3 Archiver trim tolerance
-- [ ] Task: Add a test to `tests/archiver_tests.rs` asserting the deliver-policy decision when the DB max
+- [x] Task: Add a test to `tests/archiver_tests.rs` asserting the deliver-policy decision when the DB max
   seq is *older* than the stream's first sequence (the trimmed case) resolves to `DeliverPolicy::All`.
-  Extract the decision from `archiver::initialize_deliver_policy` into a pure function
-  `choose_deliver_policy(first_stream_seq, last_db_seq) -> DeliverPolicy` and have that function call it.
-- [ ] Task: When the stream's first sequence is past database max + 1, log a warning that unarchived
+  Extract the decision from `archiver::initialize_deliver_policy` into a pure `choose_deliver_policy`
+  decision containing the `DeliverPolicy` and whether history may be trimmed; have that function call it.
+- [x] Task: When the stream's first sequence is past database max + 1, log a warning that unarchived
   messages may have been removed by the retention limits. Sequence gaps can also be read markers, so do
   not claim that messages were certainly lost. Add a pure test for the warning condition and use checked
   arithmetic for `database max + 1`.

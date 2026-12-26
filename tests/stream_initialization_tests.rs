@@ -35,9 +35,9 @@ fn test_existing_stream_behind_database_is_rejected() {
     let message = validate_existing_stream(Some(175), 174)
         .unwrap_err()
         .to_string();
-    assert!(message.contains("delete the stream and restart"));
-    assert!(message.contains("database maximum + 1"));
-    assert!(message.contains("loses messages not yet archived"));
+    assert!(message.contains("refusing to update"));
+    assert!(message.contains("database maximum"));
+    assert!(message.contains("unarchived messages may be lost"));
 }
 
 #[tokio::test]
