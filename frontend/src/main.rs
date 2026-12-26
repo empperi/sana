@@ -44,7 +44,8 @@ async fn fetch_historical_messages(
 
 #[function_component(ChatApp)]
 pub fn chat_app() -> Html {
-    let auth_check_done = use_auth_check();
+    let auth_check = use_auth_check();
+    let auth_check_done = auth_check.done;
     let ctx = use_context::<ChatStateContext>().expect("ChatStateContext not found");
     let generation_dispatch = logic::dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
 
@@ -201,7 +202,24 @@ pub fn chat_app() -> Html {
     };
 
     if !auth_check_done {
-        return html! { <div>{ "Loading..." }</div> };
+        return html! {
+            <div class="auth-check-status" data-testid="auth-check-status">
+                if let Some(error) = auth_check.error.clone() {
+                    <p data-testid="auth-check-error">{ error }</p>
+                    <button
+                        data-testid="auth-retry"
+                        onclick={Callback::from({
+                            let retry = auth_check.retry.clone();
+                            move |_| retry.emit(())
+                        })}
+                    >
+                        { "Retry" }
+                    </button>
+                } else {
+                    <div>{ "Loading..." }</div>
+                }
+            </div>
+        };
     }
 
     render_app(
