@@ -1,6 +1,6 @@
 use sana::router::create_router;
 use sana::state::{AppState, CombinedState};
-use sana::config::Config;
+use stream_support::{test_config, TestStream, TEST_STREAM_MAX_BYTES};
 use sana::db;
 use sana::logic::archiver;
 use axum::http::{Request, StatusCode};
@@ -11,12 +11,14 @@ use axum_extra::extract::cookie::Key;
 use uuid::Uuid;
 use futures::StreamExt;
 
+mod stream_support;
+
 #[path = "db/common.rs"]
 mod common;
 use common::{TestContext, create_test_user, create_test_channel, join_test_channel};
 
 async fn setup_app(ctx: &TestContext, key: Key) -> (axum::Router, AppState, String, String) {
-    let config = Config::load(None).unwrap();
+    let config = test_config();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let stream_name = format!("test-stream-{}", Uuid::new_v4());
@@ -24,6 +26,7 @@ async fn setup_app(ctx: &TestContext, key: Key) -> (axum::Router, AppState, Stri
     let _ = jetstream.get_or_create_stream(async_nats::jetstream::stream::Config {
         name: stream_name.clone(),
         subjects: vec![format!("{subject_prefix}.>")],
+        max_bytes: TEST_STREAM_MAX_BYTES,
         ..Default::default()
     }).await.unwrap();
 
@@ -42,7 +45,7 @@ async fn setup_app(ctx: &TestContext, key: Key) -> (axum::Router, AppState, Stri
         durable_name,
         stream_name.clone(),
         subject_prefix.clone(),
-        &Config::new().unwrap(),
+        &test_config(),
     )
     .await;
 
@@ -59,6 +62,7 @@ async fn test_message_persistence_to_db() {
     let ctx = TestContext::new("persistence_test").await;
     let key = Key::generate();
     let (app, state, stream_name, subject_prefix) = setup_app(&ctx, key.clone()).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
 
     let user = create_test_user(&ctx.pool, "p_user").await;
     let channel = create_test_channel(&ctx.pool, "p_chan").await;
@@ -110,7 +114,7 @@ async fn test_message_persistence_to_db() {
     
     assert!(messages.as_array().unwrap().iter().any(|m| m["message"] == "Persistent Message"),
             "REST API should return the persistent message");
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
@@ -120,6 +124,7 @@ async fn test_attachment_lookup_database_error_aborts_persistence() {
     let channel = create_test_channel(&ctx.pool, "p_error_chan").await;
     join_test_channel(&ctx.pool, user.id, channel.id).await;
     let (_app, state, stream_name, subject_prefix) = setup_app(&ctx, Key::generate()).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     state.load_channels_from_db().await.unwrap();
 
     sqlx::query("DROP TABLE attachments")
@@ -156,5 +161,5 @@ async fn test_attachment_lookup_database_error_aborts_persistence() {
     assert_eq!(message_count, 0);
     let published = tokio::time::timeout(tokio::time::Duration::from_millis(250), sub.next()).await;
     assert!(published.is_err(), "Database lookup failure must not publish to NATS");
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }

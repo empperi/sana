@@ -1,8 +1,9 @@
 mod db;
+mod stream_support;
 
 use sana::logic::nats;
 use sana::state::AppState;
-use sana::config::Config;
+use stream_support::{test_config, TestStream, TEST_STREAM_MAX_BYTES};
 use sana::messages::{ChannelEntry, ChatMessage, MessageType};
 use sana::db::channels::Channel;
 use uuid::Uuid;
@@ -11,7 +12,7 @@ use crate::db::common::TestContext;
 
 async fn setup_app_state(db_name: &str) -> (AppState, String, String) {
     let ctx = TestContext::new(db_name).await;
-    let config = Config::new().unwrap();
+    let config = test_config();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let stream_name = format!("test-stream-{}", Uuid::new_v4());
@@ -19,6 +20,7 @@ async fn setup_app_state(db_name: &str) -> (AppState, String, String) {
     jetstream.get_or_create_stream(async_nats::jetstream::stream::Config {
         name: stream_name.clone(),
         subjects: vec![format!("{subject_prefix}.>")],
+        max_bytes: TEST_STREAM_MAX_BYTES,
         ..Default::default()
     }).await.unwrap();
 
@@ -32,6 +34,7 @@ async fn setup_app_state(db_name: &str) -> (AppState, String, String) {
 #[tokio::test]
 async fn test_nats_broadcast_relay() {
     let (state, stream_name, subject_prefix) = setup_app_state("test_nats_relay").await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     let channel_name = format!("relay-test-{}", Uuid::new_v4());
     
     // 1. Create broadcast channel in state
@@ -43,7 +46,7 @@ async fn test_nats_broadcast_relay() {
         state.clone(),
         stream_name.clone(),
         subject_prefix.clone(),
-        &Config::new().unwrap(),
+        &test_config(),
     )
     .await;
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -77,12 +80,13 @@ async fn test_nats_broadcast_relay() {
     } else {
         panic!("Expected Message entry");
     }
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
 async fn test_nats_system_channel_relay() {
     let (state, stream_name, subject_prefix) = setup_app_state("test_nats_sys_relay").await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     
     // 1. Ensure system.channels exists
     let (tx, mut rx) = tokio::sync::broadcast::channel(100);
@@ -93,7 +97,7 @@ async fn test_nats_system_channel_relay() {
         state.clone(),
         stream_name.clone(),
         subject_prefix.clone(),
-        &Config::new().unwrap(),
+        &test_config(),
     )
     .await;
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -120,5 +124,5 @@ async fn test_nats_system_channel_relay() {
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     assert!(state.channel_ids.contains_key(&new_channel.name));
     assert_eq!(*state.channel_ids.get(&new_channel.name).unwrap(), new_channel.id);
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }

@@ -1,8 +1,9 @@
 mod db;
+mod stream_support;
 
 use sana::logic::archiver;
 use sana::state::AppState;
-use sana::config::Config;
+use stream_support::{test_config, TestStream, TEST_STREAM_MAX_BYTES};
 use sana::messages::{ChannelEntry, ChatMessage, MessageType};
 use sana::db::channels::{self, Channel};
 use sana::db::users;
@@ -40,7 +41,7 @@ fn test_choose_deliver_policy_and_trim_warning() {
 
 async fn setup_app_state(db_name: &str) -> AppState {
     let ctx = TestContext::new(db_name).await;
-    let config = Config::new().unwrap();
+    let config = test_config();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
 
@@ -76,6 +77,7 @@ async fn test_archiver_message_persistence() {
     
     // 2. Start archiver
     let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     start_test_archiver(&state, durable_name, stream_name.clone(), subject_prefix.clone()).await;
     
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
@@ -112,7 +114,7 @@ async fn test_archiver_message_persistence() {
     }
     
     assert!(found, "Message was not archived to database");
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
@@ -122,6 +124,7 @@ async fn test_archiver_system_channel() {
     let durable_name = format!("test-archiver-sys-{}", Uuid::new_v4());
     
     let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     start_test_archiver(&state, durable_name, stream_name.clone(), subject_prefix.clone()).await;
     
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
@@ -149,7 +152,7 @@ async fn test_archiver_system_channel() {
     }
     
     assert!(found, "System channel was not archived to database");
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
@@ -198,6 +201,7 @@ async fn test_archiver_commits_message_when_attachment_is_already_claimed() {
     tx.commit().await.unwrap();
 
     let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     start_test_archiver(&state, durable_name, stream_name.clone(), subject_prefix.clone()).await;
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
@@ -246,7 +250,7 @@ async fn test_archiver_commits_message_when_attachment_is_already_claimed() {
     tx.commit().await.unwrap();
     assert!(first_linked.is_some());
     assert!(second_linked.is_none());
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
@@ -544,6 +548,7 @@ async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
     let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
     let durable_name = format!("test-archiver-ack-{}", Uuid::new_v4());
     let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
     let stream = state.jetstream.get_stream(&stream_name).await.unwrap();
     stream
@@ -602,7 +607,7 @@ async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
     }
     assert!(archived, "following valid message was not archived");
     assert_eq!(pending, 0, "bad and good messages should both be acknowledged");
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
@@ -612,6 +617,7 @@ async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer()
     let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
     let durable_name = format!("test-archiver-retry-{}", Uuid::new_v4());
     let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
     let stream = state.jetstream.get_stream(&stream_name).await.unwrap();
     stream
@@ -632,7 +638,7 @@ async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer()
             durable_name.clone(),
             stream_name.clone(),
             subject_prefix.clone(),
-            &Config::new().unwrap(),
+            &test_config(),
         )
         .await;
     }
@@ -691,7 +697,7 @@ async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer()
     }
     assert_eq!(last_read, Some(target_id));
     assert_eq!(pending, 0);
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 #[tokio::test]
@@ -701,6 +707,7 @@ async fn test_unknown_read_marker_is_acked_after_five_deliveries() {
     let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
     let durable_name = format!("test-archiver-cap-{}", Uuid::new_v4());
     let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let test_stream = TestStream::new(&state.jetstream, stream_name.clone());
     let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
     let stream = state.jetstream.get_stream(&stream_name).await.unwrap();
     stream
@@ -745,7 +752,7 @@ async fn test_unknown_read_marker_is_acked_after_five_deliveries() {
         "marker did not reach five deliveries: {info:?}"
     );
     assert_eq!(last_read_id(&state, channel.id, user.id).await, None);
-    state.jetstream.delete_stream(&stream_name).await.unwrap();
+    test_stream.cleanup().await;
 }
 
 async fn create_test_stream(state: &AppState) -> (String, String) {
@@ -756,6 +763,7 @@ async fn create_test_stream(state: &AppState) -> (String, String) {
         .get_or_create_stream(async_nats::jetstream::stream::Config {
             name: stream_name.clone(),
             subjects: vec![format!("{subject_prefix}.>")],
+            max_bytes: TEST_STREAM_MAX_BYTES,
             ..Default::default()
         })
         .await
@@ -774,7 +782,7 @@ async fn start_test_archiver(
         durable_name,
         stream_name,
         subject_prefix,
-        &Config::new().unwrap(),
+        &test_config(),
     )
     .await;
 }
