@@ -75,6 +75,20 @@ async fn test_subscribe_error_is_safe_and_can_be_retried() {
     assert!(metadata.starts_with("MESSAGE"), "retry did not subscribe: {}", metadata);
     assert!(metadata.contains("metadata"), "retry did not send metadata: {}", metadata);
 
+    let sequence = match state
+        .jetstream
+        .get_stream(sana::logic::stream::DEFAULT_STREAM_NAME)
+        .await
+    {
+        Ok(mut stream) => stream
+            .info()
+            .await
+            .unwrap()
+            .state
+            .last_sequence
+            .saturating_add(1),
+        Err(_) => 1,
+    };
     let live_message = ChatMessage {
         id: Uuid::new_v4(),
         channel_id: channel.id,
@@ -82,13 +96,16 @@ async fn test_subscribe_error_is_safe_and_can_be_retried() {
         user: user.username,
         timestamp: Utc::now(),
         message: "after retry".to_string(),
-        seq: Some(1),
+        seq: Some(sequence),
         msg_type: MessageType::Chat,
         attachments: Vec::new(),
     };
     let live_id = live_message.id;
     let payload = serde_json::to_string(&ChannelEntry::Message(live_message)).unwrap();
-    state.channels.get(&channel_name).unwrap().send(payload).unwrap();
+    state.channels.get(&channel_name).unwrap().send(sana::messages::BroadcastEntry {
+        sequence,
+        payload,
+    }).unwrap();
     let live = next_text(&mut socket).await;
     assert!(live.starts_with("MESSAGE"), "live message was not forwarded: {}", live);
     assert!(live.contains(&live_id.to_string()), "wrong live message: {}", live);

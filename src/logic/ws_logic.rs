@@ -2,7 +2,25 @@ use crate::state::AppState;
 use crate::stomp::StompCommand;
 use bytes::Bytes;
 use uuid::Uuid;
-use crate::messages::{AttachmentMeta, ChatMessage, ChannelEntry};
+use crate::messages::{AttachmentMeta, BroadcastEntry, ChatMessage, ChannelEntry};
+use futures::StreamExt;
+
+#[derive(Clone, Debug)]
+pub struct ReplayConfig {
+    pub stream_name: String,
+    pub subject_prefix: String,
+    pub enabled: bool,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self {
+            stream_name: crate::logic::stream::DEFAULT_STREAM_NAME.to_string(),
+            subject_prefix: "topic".to_string(),
+            enabled: true,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum WsAction {
@@ -94,10 +112,33 @@ pub async fn handle_subscribe(
     state: &AppState,
     tx_internal: &tokio::sync::mpsc::Sender<String>,
 ) -> Result<(), WsError> {
+    handle_subscribe_with_replay(
+        channel_name,
+        last_seen_seq,
+        user_id,
+        state,
+        tx_internal,
+        ReplayConfig::default(),
+    )
+    .await
+}
+
+pub async fn handle_subscribe_with_replay(
+    channel_name: String,
+    last_seen_seq: Option<u64>,
+    user_id: Uuid,
+    state: &AppState,
+    tx_internal: &tokio::sync::mpsc::Sender<String>,
+    replay: ReplayConfig,
+) -> Result<(), WsError> {
     tracing::info!("Subscribing to channel: {}", channel_name);
+    let stream_last_before_subscribe =
+        stream_last_sequence(&state.jetstream, &replay.stream_name).await;
 
     if channel_name == "system.channels" {
-        handle_system_subscribe(state, tx_internal).await;
+        let initial_cursor =
+            initial_forwarding_cursor(None, last_seen_seq, stream_last_before_subscribe);
+        handle_system_subscribe(state, tx_internal, replay, initial_cursor).await;
         return Ok(());
     }
 
@@ -121,6 +162,7 @@ pub async fn handle_subscribe(
 
     let mut db_history = Vec::new();
     let mut last_db_seq = 0;
+    let mut history_cursor = None;
 
     if let Some(cid) = channel_id {
         let mut db_tx = state.db_pool.begin().await.map_err(|e| {
@@ -138,6 +180,9 @@ pub async fn handle_subscribe(
                 last_db_seq = last_db_seq.max(s);
             }
             if should_send(seq, last_seen_seq) {
+                if let Some(s) = seq {
+                    history_cursor = Some(history_cursor.map_or(s, |current: u64| current.max(s)));
+                }
                 match msg.msg_type {
                     crate::messages::MessageType::Join => {
                         db_history.push(ChannelEntry::UserJoined {
@@ -158,26 +203,30 @@ pub async fn handle_subscribe(
     let metadata_entry = ChannelEntry::Metadata { last_read_message_id };
     send_entry(&channel_name, metadata_entry, tx_internal).await;
 
-    let mem_history: Vec<ChannelEntry> = state
-        .message_store
-        .get_entries(&channel_name)
-        .into_iter()
-        .filter(|entry| {
-            let seq = match &entry {
-                ChannelEntry::Message(m) => m.seq,
-                _ => None,
-            };
-            seq.is_none_or(|s| s > last_db_seq) && should_send(seq, last_seen_seq)
-        })
-        .collect();
+    let mut mem_history = Vec::new();
+    for entry in state.message_store.get_entries(&channel_name) {
+        let seq = entry_sequence(&entry);
+        if seq.is_none_or(|s| s > last_db_seq) && should_send(seq, last_seen_seq) {
+            if let Some(s) = seq {
+                history_cursor = Some(history_cursor.map_or(s, |current: u64| current.max(s)));
+            }
+            mem_history.push(entry);
+        }
+    }
 
     let combined_history = merge_and_deduplicate(db_history, mem_history);
-
-    // Send history in batches of 20
     send_in_batches(&channel_name, combined_history, tx_internal).await;
 
-    // Start forwarding buffered and future live messages only after setup succeeds.
-    spawn_forwarding_task(channel_name, live_rx, tx_internal.clone());
+    let initial_cursor =
+        initial_forwarding_cursor(history_cursor, last_seen_seq, stream_last_before_subscribe);
+    spawn_forwarding_task(
+        channel_name,
+        live_rx,
+        tx_internal.clone(),
+        state.clone(),
+        replay,
+        initial_cursor,
+    );
     Ok(())
 }
 
@@ -210,10 +259,22 @@ pub async fn send_in_batches(channel_name: &str, history: Vec<ChannelEntry>, tx:
     }
 }
 
-async fn handle_system_subscribe(state: &AppState, tx_internal: &tokio::sync::mpsc::Sender<String>) {
-    send_initial_channels(state, tx_internal).await;
+async fn handle_system_subscribe(
+    state: &AppState,
+    tx_internal: &tokio::sync::mpsc::Sender<String>,
+    replay: ReplayConfig,
+    initial_cursor: u64,
+) {
+    let _ = send_initial_channels(state, tx_internal).await;
     let tx = get_or_create_broadcast_channel("system.channels", state);
-    spawn_forwarding_task("system.channels".to_string(), tx.subscribe(), tx_internal.clone());
+    spawn_forwarding_task(
+        "system.channels".to_string(),
+        tx.subscribe(),
+        tx_internal.clone(),
+        state.clone(),
+        replay,
+        initial_cursor,
+    );
 }
 
 fn should_send(seq: Option<u64>, last_seen: Option<u64>) -> bool {
@@ -221,6 +282,30 @@ fn should_send(seq: Option<u64>, last_seen: Option<u64>) -> bool {
         (Some(s), Some(last)) => s > last,
         _ => true,
     }
+}
+
+pub fn initial_forwarding_cursor(
+    history_max: Option<u64>,
+    last_seen_seq: Option<u64>,
+    stream_last: Option<u64>,
+) -> u64 {
+    history_max.or(last_seen_seq).or(stream_last).unwrap_or(0)
+}
+
+fn entry_sequence(entry: &ChannelEntry) -> Option<u64> {
+    match entry {
+        ChannelEntry::Message(message) => message.seq,
+        _ => None,
+    }
+}
+
+async fn stream_last_sequence(
+    jetstream: &async_nats::jetstream::Context,
+    stream_name: &str,
+) -> Option<u64> {
+    let mut stream = jetstream.get_stream(stream_name).await.ok()?;
+    let info = stream.info().await.ok()?;
+    Some(info.state.last_sequence)
 }
 
 async fn send_entry(channel_name: &str, entry: ChannelEntry, tx: &tokio::sync::mpsc::Sender<String>) {
@@ -251,41 +336,259 @@ pub fn format_subscribe_error(message: &str, destination: &str, permanent: bool)
     )
 }
 
-fn spawn_forwarding_task(channel_name: String, mut rx: tokio::sync::broadcast::Receiver<String>, tx_internal: tokio::sync::mpsc::Sender<String>) {
-    tokio::spawn(async move {
-        while let Ok(msg_json) = rx.recv().await {
-            let seq_header = if let Ok(entry) = serde_json::from_str::<ChannelEntry>(&msg_json) {
-                match entry {
-                    ChannelEntry::Message(m) => m.seq.map(|s| format!("seq:{}\n", s)).unwrap_or_default(),
-                    _ => String::new(),
-                }
-            } else {
-                String::new()
-            };
+#[derive(Debug)]
+pub enum ReplayError {
+    SocketClosed,
+    JetStream(String),
+}
 
-            let stomp_msg = format!("MESSAGE\ndestination:/topic/{}\n{}\n{}\0", channel_name, seq_header, msg_json);
-            if tx_internal.send(stomp_msg).await.is_err() {
-                break;
+fn spawn_forwarding_task(
+    channel_name: String,
+    mut rx: tokio::sync::broadcast::Receiver<BroadcastEntry>,
+    tx_internal: tokio::sync::mpsc::Sender<String>,
+    state: AppState,
+    replay: ReplayConfig,
+    initial_cursor: u64,
+) {
+    tokio::spawn(async move {
+        let mut cursor = initial_cursor;
+        loop {
+            let event = tokio::select! {
+                _ = tx_internal.closed() => return,
+                event = rx.recv() => event,
+            };
+            match event {
+                Ok(entry) => {
+                    if entry.sequence <= cursor {
+                        continue;
+                    }
+                    let has_gap = cursor
+                        .checked_add(1)
+                        .is_none_or(|next| entry.sequence > next);
+                    if has_gap {
+                        if !replay.enabled
+                            || !recover_forwarding(
+                                &state,
+                                &replay,
+                                &channel_name,
+                                &mut cursor,
+                                &tx_internal,
+                            )
+                            .await
+                        {
+                            return;
+                        }
+                        if entry.sequence <= cursor {
+                            continue;
+                        }
+                    }
+                    let stomp_msg = format_broadcast_payload(
+                        &channel_name,
+                        entry.sequence,
+                        &entry.payload,
+                    );
+                    if tx_internal.send(stomp_msg).await.is_err() {
+                        return;
+                    }
+                    cursor = entry.sequence;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if !replay.enabled
+                        || !recover_forwarding(
+                            &state,
+                            &replay,
+                            &channel_name,
+                            &mut cursor,
+                            &tx_internal,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
         }
     });
 }
 
-async fn send_initial_channels(state: &AppState, tx_internal: &tokio::sync::mpsc::Sender<String>) {
-    let channels_list: Vec<String> = state.channels.iter().map(|r| r.key().clone()).collect();
-    
-    for name in channels_list {
-        if name != "system.channels" {
-            let stomp_msg = format!("MESSAGE\ndestination:/topic/system.channels\n\n{}\0", name);
-            let _ = tx_internal.send(stomp_msg).await;
+async fn recover_forwarding(
+    state: &AppState,
+    replay: &ReplayConfig,
+    channel_name: &str,
+    cursor: &mut u64,
+    tx_internal: &tokio::sync::mpsc::Sender<String>,
+) -> bool {
+    let mut backoff = std::time::Duration::from_millis(100);
+    loop {
+        match replay_channel(state, replay, channel_name, cursor, tx_internal).await {
+            Ok(()) => return true,
+            Err(ReplayError::SocketClosed) => return false,
+            Err(ReplayError::JetStream(error)) => {
+                tracing::warn!(
+                    "Channel {} replay failed: {}. Retrying",
+                    channel_name,
+                    error
+                );
+                if channel_name == "system.channels"
+                    && !send_initial_channels(state, tx_internal).await
+                {
+                    return false;
+                }
+                tokio::select! {
+                    _ = tx_internal.closed() => return false,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = std::cmp::min(
+                    backoff * 2,
+                    std::time::Duration::from_secs(2),
+                );
+            }
         }
     }
 }
 
-fn get_or_create_broadcast_channel(channel_name: &str, state: &AppState) -> tokio::sync::broadcast::Sender<String> {
+pub async fn replay_channel(
+    state: &AppState,
+    config: &ReplayConfig,
+    channel_name: &str,
+    cursor: &mut u64,
+    tx_internal: &tokio::sync::mpsc::Sender<String>,
+) -> Result<(), ReplayError> {
+    let mut stream = state
+        .jetstream
+        .get_stream(&config.stream_name)
+        .await
+        .map_err(|error| ReplayError::JetStream(error.to_string()))?;
+    let info = stream
+        .info()
+        .await
+        .map_err(|error| ReplayError::JetStream(error.to_string()))?;
+    let captured_last = info.state.last_sequence;
+    let first_sequence = info.state.first_sequence;
+    let Some(start) = (*cursor).checked_add(1) else {
+        return Ok(());
+    };
+    if start > captured_last {
+        return Ok(());
+    }
+    let start = if start < first_sequence {
+        tracing::warn!(
+            "Replay start for channel {} may have been trimmed; using first available sequence {}",
+            channel_name,
+            first_sequence
+        );
+        first_sequence
+    } else {
+        start
+    };
+    if start > captured_last {
+        return Ok(());
+    }
+
+    let mut consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
+                start_sequence: start,
+            },
+            filter_subject: replay_subject(config, channel_name),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| ReplayError::JetStream(error.to_string()))?;
+    let consumer_info = consumer
+        .info()
+        .await
+        .map_err(|error| ReplayError::JetStream(error.to_string()))?;
+    let mut remaining = consumer_info.num_pending;
+    if remaining == 0 {
+        return Ok(());
+    }
+
+    let mut messages = consumer
+        .messages()
+        .await
+        .map_err(|error| ReplayError::JetStream(error.to_string()))?;
+    while let Some(result) = messages.next().await {
+        let message = result.map_err(|error| ReplayError::JetStream(error.to_string()))?;
+        let sequence = message
+            .info()
+            .map_err(|error| ReplayError::JetStream(error.to_string()))?
+            .stream_sequence;
+        if sequence > *cursor {
+            let payload = String::from_utf8_lossy(&message.payload);
+            let payload = payload_with_sequence(channel_name, payload.as_ref(), sequence);
+            let stomp_msg = format_broadcast_payload(channel_name, sequence, &payload);
+            tx_internal
+                .send(stomp_msg)
+                .await
+                .map_err(|_| ReplayError::SocketClosed)?;
+            *cursor = sequence;
+        }
+        message
+            .ack()
+            .await
+            .map_err(|error| ReplayError::JetStream(error.to_string()))?;
+        remaining = remaining.saturating_sub(1);
+        if sequence >= captured_last || remaining == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn replay_subject(config: &ReplayConfig, channel_name: &str) -> String {
+    let encoded_channel = if channel_name == "system.channels" {
+        "system.channels".to_string()
+    } else {
+        crate::nats_util::encode(channel_name)
+    };
+    format!("{}.{}", config.subject_prefix, encoded_channel)
+}
+
+fn payload_with_sequence(channel_name: &str, payload: &str, sequence: u64) -> String {
+    if channel_name == "system.channels" {
+        return payload.to_string();
+    }
+    let Ok(mut entry) = serde_json::from_str::<ChannelEntry>(payload) else {
+        return payload.to_string();
+    };
+    if let ChannelEntry::Message(ref mut message) = entry {
+        message.seq = Some(sequence);
+    }
+    serde_json::to_string(&entry).unwrap_or_else(|_| payload.to_string())
+}
+
+fn format_broadcast_payload(channel_name: &str, sequence: u64, payload: &str) -> String {
+    format!(
+        "MESSAGE\ndestination:/topic/{}\nseq:{}\n\n{}\0",
+        channel_name, sequence, payload
+    )
+}
+
+async fn send_initial_channels(
+    state: &AppState,
+    tx_internal: &tokio::sync::mpsc::Sender<String>,
+) -> bool {
+    let channels_list: Vec<String> = state.channels.iter().map(|r| r.key().clone()).collect();
+    for name in channels_list {
+        if name != "system.channels" {
+            let stomp_msg = format!("MESSAGE\ndestination:/topic/system.channels\n\n{}\0", name);
+            if tx_internal.send(stomp_msg).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn get_or_create_broadcast_channel(
+    channel_name: &str,
+    state: &AppState,
+) -> tokio::sync::broadcast::Sender<BroadcastEntry> {
     state.channels.entry(channel_name.to_string())
         .or_insert_with(|| {
-            let (tx, _rx) = tokio::sync::broadcast::channel(100);
+            let (tx, _rx) = tokio::sync::broadcast::channel(crate::state::BROADCAST_CAPACITY);
             tx
         })
         .clone()

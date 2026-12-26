@@ -79,6 +79,12 @@ impl ChannelEntry {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BroadcastEntry {
+    pub sequence: u64,
+    pub payload: String,
+}
+
 pub struct MessageStore {
     // Map of channel_name -> List of entries
     messages: DashMap<String, Vec<ChannelEntry>>,

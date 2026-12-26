@@ -72,7 +72,7 @@ async fn test_nats_broadcast_relay() {
     
     // 4. Verify reception from internal broadcast
     let received_raw = tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
-    let received_entry: ChannelEntry = serde_json::from_str(&received_raw).unwrap();
+    let received_entry: ChannelEntry = serde_json::from_str(&received_raw.payload).unwrap();
     
     if let ChannelEntry::Message(m) = received_entry {
         assert_eq!(m.id, msg_id);
@@ -115,7 +115,7 @@ async fn test_nats_system_channel_relay() {
     
     // 4. Verify reception and state update
     let received_raw = tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
-    let received_chan: Channel = serde_json::from_str(&received_raw).unwrap();
+    let received_chan: Channel = serde_json::from_str(&received_raw.payload).unwrap();
     
     assert_eq!(received_chan.id, new_channel.id);
     assert_eq!(received_chan.name, new_channel.name);

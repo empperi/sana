@@ -6,7 +6,9 @@ use sqlx::PgPool;
 use axum_extra::extract::cookie::Key;
 use axum::extract::FromRef;
 use std::sync::Arc;
-use crate::messages::MessageStore;
+use crate::messages::{BroadcastEntry, MessageStore};
+
+pub const BROADCAST_CAPACITY: usize = 1024;
 use chrono::{DateTime, Utc};
 
 use uuid::Uuid;
@@ -20,7 +22,7 @@ pub struct SessionCacheEntry {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub channels: Arc<DashMap<String, broadcast::Sender<String>>>,
+    pub channels: Arc<DashMap<String, broadcast::Sender<BroadcastEntry>>>,
     pub channel_ids: Arc<DashMap<String, Uuid>>,
     pub nats_client: Client,
     pub jetstream: async_nats::jetstream::Context,
@@ -52,14 +54,14 @@ impl AppState {
         for c in channels {
             self.channel_ids.insert(c.name.clone(), c.id);
             self.channels.entry(c.name.clone()).or_insert_with(|| {
-                let (tx, _rx) = broadcast::channel(100);
+                let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
                 tx
             });
         }
 
         // Also ensure system.channels exists in chans map
         self.channels.entry("system.channels".to_string()).or_insert_with(|| {
-            let (tx, _rx) = broadcast::channel(100);
+            let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
             tx
         });
 

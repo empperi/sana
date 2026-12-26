@@ -10,9 +10,8 @@
   `AppState.channels` (`src/state.rs`).
 - **Forwarding tasks:** `src/logic/ws_logic.rs::spawn_forwarding_task` — one task per (socket, channel), reads the
   broadcast receiver, writes STOMP MESSAGE frames into the socket's mpsc sender.
-- **Broadcast channels** currently use capacity 100 in three places: `state.rs::load_channels_from_db` (twice)
-  and `ws_logic.rs::get_or_create_broadcast_channel`. Phase 2 will replace these with one shared constant
-  set to 1024.
+- **Broadcast channels** use one shared capacity of 1024 in `state.rs::load_channels_from_db` (twice)
+  and `ws_logic.rs::get_or_create_broadcast_channel`.
 - **Archiver:** `src/logic/archiver.rs` — durable pull consumer, resumes from `MAX(seq)` in the DB, falls back to
   `DeliverPolicy::All` when the stream was trimmed past it.
 - **Tests:** `tests/nats_consumer_tests.rs`, `tests/archiver_tests.rs`, `tests/ws_logic_tests.rs` show the
@@ -29,7 +28,7 @@
 - Stream creation is centralized in `src/logic/stream.rs`; every creation and recreation path must
   apply the same validated retention limits.
 - Archiver deliver-policy selection is in `initialize_deliver_policy`.
-- Phase 2 will use JetStream replay rather than `MessageStore` back-fill. Phase 3 initializes its resume
+- Phase 2 uses JetStream replay rather than `MessageStore` back-fill. Phase 3 initializes its resume
   cursor from the stream before creating the first consumer.
 
 ## Phase 1: Stream retention limits (B3)
@@ -74,48 +73,47 @@
 ## Phase 2: Lagged-subscriber recovery via JetStream replay (B5)
 
 ### 2.1 Replace MessageStore back-fill
-- [ ] Task: Current code creates broadcast channels with capacity 100 in three places. Phase 2 will replace
-  those creation sites with one shared constant set to 1024; do not describe 1024 as the current capacity.
-- [ ] Task: Do not implement the old `MessageStore` back-fill. After `Lagged`, the missed messages are the
+- [x] Task: Phase 2 uses one shared broadcast capacity constant set to 1024 at all three creation sites.
+- [x] Task: Do not implement the old `MessageStore` back-fill. After `Lagged`, the missed messages are the
   oldest ones, while `MessageStore` holds only the newest 100. JetStream replay handles the remaining gap.
-- [ ] Task: Carry the stream sequence next to the payload in the broadcast channel so read markers and
+- [x] Task: Carry the stream sequence next to the payload in the broadcast channel so read markers and
   joins have a sequence too, without changing the client JSON.
-- [ ] Task: On `Lagged`, capture the stream's last sequence at that moment and replay the channel's
+- [x] Task: On `Lagged`, capture the stream's last sequence at that moment and replay the channel's
   subject from `last_forwarded_seq + 1` through the captured last sequence. Then continue live forwarding.
-- [ ] Task: Initialize the cursor from the greatest sequence sent as history. If no history was sent, use
+- [x] Task: Initialize the cursor from the greatest sequence sent as history. If no history was sent, use
   `last_seen_seq` when the client supplied one; otherwise capture the stream's last sequence before the
   live subscription and use that as the initial cursor. Do not replay all retained history.
-- [ ] Task: Skip live entries whose sequence is at or below the cursor; send everything above it.
-- [ ] Task: Advance the cursor only after the entry was sent to the socket queue. If the task lags again
+- [x] Task: Skip live entries whose sequence is at or below the cursor; send everything above it.
+- [x] Task: Advance the cursor only after the entry was sent to the socket queue. If the task lags again
   during or after a replay, replay again from the cursor.
-- [ ] Task: End replay when an entry reaches the captured last sequence OR the filtered consumer reports
+- [x] Task: End replay when an entry reaches the captured last sequence OR the filtered consumer reports
   nothing pending, whichever comes first. If the consumer has nothing pending when it is created, finish
   at once without waiting for a message.
-- [ ] Task: If the replay start has already been trimmed, replay from the stream's first available
+- [x] Task: If the replay start has already been trimmed, replay from the stream's first available
   sequence and log a warning; do not claim that messages were certainly lost because read markers can
   also create gaps.
-- [ ] Task: If replay fails, log it and retry from the same cursor with capped backoff. Do not send a
+- [x] Task: If replay fails, log it and retry from the same cursor with capped backoff. Do not send a
   STOMP `ERROR`: the server ignores a repeated `SUBSCRIBE` for an active channel, so a client retry would
   not recover anything. Never stop silently while the socket is open; only `Closed` or a socket send
   failure may terminate it.
-- [ ] Task: Give `system.channels` its own recovery, for example resending the current channel list on
+- [x] Task: Give `system.channels` its own recovery, for example resending the current channel list on
   `Lagged` or replay failure, and then continue live forwarding.
 
 ### 2.2 Verification
-- [ ] Task: Use a small test broadcast capacity and a slow socket queue to force real lag, not a simulated
+- [x] Task: Use a small test broadcast capacity and a slow socket queue to force real lag, not a simulated
   error.
-- [ ] Task: The main lag test misses more than 100 entries: every message id arrives exactly once and in
+- [x] Task: The main lag test misses more than 100 entries: every message id arrives exactly once and in
   sequence order, and a message sent afterwards also arrives. Prove the main lag test fails when replay
   is disabled.
-- [ ] Task: Verify read markers and joins missed during lag are replayed too.
-- [ ] Task: Cover lag before the first live message for a new client and for a client that sent
+- [x] Task: Verify read markers and joins missed during lag are replayed too.
+- [x] Task: Cover lag before the first live message for a new client and for a client that sent
   `last_seen_seq`.
-- [ ] Task: Cover lag again while a replay is running.
-- [ ] Task: Cover the newest stream message belonging to another channel, nothing to replay, and a trimmed
+- [x] Task: Cover lag again while a replay is running.
+- [x] Task: Cover the newest stream message belonging to another channel, nothing to replay, and a trimmed
   replay start.
-- [ ] Task: Make replay fail first and then succeed without losing or duplicating entries.
-- [ ] Task: Verify the task ends when the socket closes, including during replay and during backoff.
-- [ ] Task: Verify `system.channels` recovers after lag.
+- [x] Task: Make replay fail first and then succeed without losing or duplicating entries.
+- [x] Task: Verify the task ends when the socket closes, including during replay and during backoff.
+- [x] Task: Verify `system.channels` recovers after lag.
 
 ### 2.3 Conductor — User Manual Verification 'Phase 2'
 - [ ] Task: Conductor — User Manual Verification 'Phase 2' (Protocol in workflow.md).

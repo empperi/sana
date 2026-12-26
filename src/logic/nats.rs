@@ -119,20 +119,20 @@ async fn handle_nats_message(
     tracing::debug!("Received from NATS on {} (seq {}): {}", channel_name, sequence, payload);
 
     if channel_name == "system.channels" {
-        handle_system_channels_message(payload, state).await;
+        handle_system_channels_message(payload, sequence, state).await;
     } else {
         handle_chat_message(channel_name, payload, sequence, state).await;
     }
 }
 
-async fn handle_system_channels_message(payload: String, state: &AppState) {
+async fn handle_system_channels_message(payload: String, sequence: u64, state: &AppState) {
     if let Ok(channel) = serde_json::from_str::<crate::db::channels::Channel>(&payload) {
         tracing::info!("NATS: Received new channel notification: {}", channel.name);
 
         state.channel_ids.insert(channel.name.clone(), channel.id);
 
         if let Some(tx) = state.channels.get("system.channels") {
-            let _ = tx.send(payload);
+            let _ = tx.send(crate::messages::BroadcastEntry { sequence, payload });
         }
     } else {
         tracing::warn!("NATS: Failed to parse channel from system.channels: {}", payload);
@@ -153,7 +153,10 @@ async fn handle_chat_message(channel_name: String, payload: String, sequence: u6
 
         if let Ok(final_payload) = serde_json::to_string(&entry) {
             if let Some(tx) = state.channels.get(&channel_name) {
-                let _ = tx.send(final_payload);
+                let _ = tx.send(crate::messages::BroadcastEntry {
+                    sequence,
+                    payload: final_payload,
+                });
             }
         }
     } else {

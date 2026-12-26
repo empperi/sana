@@ -8,8 +8,8 @@ three defects that cause data loss or unbounded growth:
 1. **B3 — Unbounded JetStream retention.** The `SANA` stream is created with no `max_age`/`max_bytes` limits, so
    every message and read marker is retained forever → guaranteed disk exhaustion.
 2. **B5 — A message burst silently kills live delivery.** The per-subscription forwarding task exits on
-  `broadcast::error::RecvError::Lagged` (current buffer is 100), so the client stops receiving that channel while
-  still believing it is subscribed. Phase 2 will change the shared broadcast capacity to 1024.
+  `broadcast::error::RecvError::Lagged` (buffer is 1024), so the client stops receiving that channel while
+  still believing it is subscribed unless Phase 2 replay recovers the gap.
 3. **B7 — Server-side NATS consumer restarts lose live messages.** The fan-out consumer uses
    `DeliverPolicy::New`; when its message loop errors and the outer loop recreates it, everything published in
    between is never broadcast to that replica's connected clients.
@@ -36,8 +36,7 @@ three defects that cause data loss or unbounded growth:
 
 ### Lagged-subscriber recovery
 
-- Current code creates broadcast channels with capacity 100 in three places. Phase 2 will replace those
-  sites with one shared constant set to 1024; 1024 is not the current capacity.
+- Phase 2 uses one shared broadcast capacity constant set to 1024 at all three channel creation sites.
 - Do not use the old `MessageStore` back-fill. After `Lagged`, missed messages are the oldest ones,
   while `MessageStore` holds only the newest 100. JetStream replay handles the remaining gap.
 - Carry the stream sequence next to the payload in the broadcast channel so read markers and joins have
