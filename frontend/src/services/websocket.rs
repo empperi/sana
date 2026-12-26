@@ -31,6 +31,7 @@ pub enum ConnectionOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionTiming {
     pub response_timeout_ms: u64,
+    pub subscribe_response_timeout_ms: u64,
     pub flush_delay_ms: u64,
     pub stability_ms: u64,
 }
@@ -39,6 +40,7 @@ impl Default for ConnectionTiming {
     fn default() -> Self {
         Self {
             response_timeout_ms: 10_000,
+            subscribe_response_timeout_ms: 45_000,
             flush_delay_ms: 500,
             stability_ms: 10_000,
         }
@@ -372,7 +374,7 @@ impl WebSocketService {
             on_status_change,
             &subscriptions,
             delay,
-            timing.response_timeout_ms,
+            timing.subscribe_response_timeout_ms,
         )
         .await
         .is_err()

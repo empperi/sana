@@ -235,6 +235,37 @@ fn test_try_send_to_channel_preserves_full_and_closed_frames() {
     assert_eq!(closed.frame, "third");
 }
 
+#[tokio::test]
+async fn test_connected_and_subscribe_timeouts_are_independent() {
+    let delays = Rc::new(RefCell::new(Vec::new()));
+    let buffer = Rc::new(RefCell::new(vec![
+        "SUBSCRIBE\ndestination:/topic/general\n\n\0".to_string(),
+    ]));
+    let timing = ConnectionTiming {
+        response_timeout_ms: 10_000,
+        subscribe_response_timeout_ms: 45_000,
+        flush_delay_ms: 0,
+        stability_ms: 0,
+    };
+
+    let outcome = run_connection_loop_with_delay(
+        MockRead::new(vec![connected_frame()], true),
+        MockSink {
+            messages: Rc::new(RefCell::new(Vec::new())),
+            fail_on: None,
+        },
+        buffer,
+        timing,
+        &RecordingDelay {
+            delays: delays.clone(),
+        },
+    )
+    .await;
+
+    assert_eq!(outcome, ConnectionOutcome::Failed);
+    assert_eq!(delays.borrow().as_slice(), &[10_000, 45_000]);
+}
+
 struct TestDelay;
 
 impl ConnectionDelay for TestDelay {
@@ -244,6 +275,22 @@ impl ConnectionDelay for TestDelay {
         }
         Box::pin(async move {
             tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+        })
+    }
+}
+
+struct RecordingDelay {
+    delays: Rc<RefCell<Vec<u64>>>,
+}
+
+impl ConnectionDelay for RecordingDelay {
+    fn delay(&self, milliseconds: u64) -> ConnectionDelayFuture {
+        self.delays.borrow_mut().push(milliseconds);
+        if milliseconds == 0 {
+            return Box::pin(futures::future::ready(()));
+        }
+        Box::pin(async move {
+            tokio::task::yield_now().await;
         })
     }
 }
@@ -296,6 +343,7 @@ fn connected_frame() -> Message {
 fn test_timing(stability_ms: u64) -> ConnectionTiming {
     ConnectionTiming {
         response_timeout_ms: 1,
+        subscribe_response_timeout_ms: 1,
         flush_delay_ms: 0,
         stability_ms,
     }
@@ -306,6 +354,16 @@ async fn run_connection_loop(
     sink: MockSink,
     buffer: Rc<RefCell<Vec<String>>>,
     timing: ConnectionTiming,
+) -> ConnectionOutcome {
+    run_connection_loop_with_delay(read, sink, buffer, timing, &TestDelay).await
+}
+
+async fn run_connection_loop_with_delay(
+    read: MockRead,
+    sink: MockSink,
+    buffer: Rc<RefCell<Vec<String>>>,
+    timing: ConnectionTiming,
+    delay: &dyn ConnectionDelay,
 ) -> ConnectionOutcome {
     let (_tx, mut rx) = futures::channel::mpsc::channel(10);
     let on_message = Callback::from(|_: (String, ChannelEntry)| {});
@@ -329,7 +387,7 @@ async fn run_connection_loop(
         &on_subscription,
         &on_subscription_failure,
         timing,
-        &TestDelay,
+        delay,
     )
     .await
 }
