@@ -223,6 +223,345 @@ async fn test_archiver_commits_message_when_attachment_is_already_claimed() {
     assert!(second_linked.is_none());
 }
 
+#[tokio::test]
+async fn test_process_stream_returns_error_item() {
+    let stream = futures::stream::iter(vec![Ok(1), Err("stream failed")]);
+    let mut handled = Vec::new();
+
+    let result = archiver::process_stream(stream, |message| {
+        handled.push(message);
+        async {}
+    })
+    .await;
+
+    assert_eq!(result, Err("stream failed"));
+    assert_eq!(handled, vec![1]);
+}
+
+#[tokio::test]
+async fn test_transient_database_failures_are_not_acknowledged() {
+    for stage in ["begin", "query", "commit"] {
+        let acked = std::cell::Cell::new(false);
+        let result = archiver::run_with_ack(
+            || async {
+                Err::<(), archiver::ArchiverError>(archiver::ArchiverError::Transient(format!(
+                    "{} failed",
+                    stage
+                )))
+            },
+            || async {
+                acked.set(true);
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(archiver::ArchiverError::Transient(_))));
+        assert!(!acked.get(), "{} failure was acknowledged", stage);
+    }
+}
+
+#[tokio::test]
+async fn test_permanent_poison_message_is_acknowledged() {
+    let acked = std::cell::Cell::new(false);
+    let result = archiver::run_with_ack(
+        || async {
+            Err::<(), archiver::ArchiverError>(archiver::ArchiverError::Permanent(
+                "invalid payload".to_string(),
+            ))
+        },
+        || async {
+            acked.set(true);
+        },
+    )
+    .await;
+
+    assert!(matches!(result, Err(archiver::ArchiverError::Permanent(_))));
+    assert!(acked.get());
+}
+
+#[test]
+fn test_archiver_reconnect_delay_is_two_seconds() {
+    assert_eq!(archiver::RECONNECT_DELAY, std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn test_process_payload_classifies_malformed_entries_as_permanent() {
+    let state = setup_app_state("test_process_payload_malformed").await;
+
+    for channel_name in ["chat", "system.channels"] {
+        let result = archiver::process_payload(channel_name, "{not json", 1, &state).await;
+        assert!(
+            matches!(&result, Err(archiver::ArchiverError::Permanent(_))),
+            "{} payload should be permanent: {:?}",
+            channel_name,
+            result
+        );
+        assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+    }
+}
+
+#[tokio::test]
+async fn test_process_payload_closed_pool_is_transient() {
+    let state = setup_app_state("test_process_payload_closed_pool").await;
+    let message = archiver_chat_message(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "closed-pool",
+        Vec::new(),
+    );
+    let payload = serde_json::to_string(&ChannelEntry::Message(message)).unwrap();
+    state.db_pool.close().await;
+
+    let result = archiver::process_payload("closed-pool", &payload, 1, &state).await;
+    assert!(matches!(&result, Err(archiver::ArchiverError::Transient(_))));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Redeliver);
+}
+
+#[tokio::test]
+async fn test_process_payload_missing_table_is_transient() {
+    let state = setup_app_state("test_process_payload_missing_table").await;
+    let message = archiver_chat_message(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "missing-table",
+        Vec::new(),
+    );
+    let payload = serde_json::to_string(&ChannelEntry::Message(message)).unwrap();
+    sqlx::query("ALTER TABLE messages RENAME TO messages_unavailable")
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+    let result = archiver::process_payload("missing-table", &payload, 1, &state).await;
+    sqlx::query("ALTER TABLE messages_unavailable RENAME TO messages")
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+    assert!(matches!(&result, Err(archiver::ArchiverError::Transient(_))));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Redeliver);
+}
+
+#[tokio::test]
+async fn test_process_payload_missing_join_channel_is_permanent() {
+    let state = setup_app_state("test_process_payload_missing_join").await;
+    let payload = serde_json::to_string(&ChannelEntry::UserJoined {
+        id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        username: "missing-channel-user".to_string(),
+        timestamp: Utc::now(),
+    })
+    .unwrap();
+
+    let result = archiver::process_payload("missing-channel", &payload, 1, &state).await;
+    assert!(matches!(&result, Err(archiver::ArchiverError::Permanent(_))));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+}
+
+#[tokio::test]
+async fn test_process_payload_nul_message_is_permanent() {
+    let state = setup_app_state("test_process_payload_nul").await;
+    let (channel, user) = seed_chat_fixture(&state, "nul-channel").await;
+    let mut message = archiver_chat_message(
+        Uuid::new_v4(),
+        channel.id,
+        user.id,
+        &user.username,
+        Vec::new(),
+    );
+    message.message = "bad \0 character".to_string();
+    let payload = serde_json::to_string(&ChannelEntry::Message(message)).unwrap();
+
+    let result = archiver::process_payload(&channel.name, &payload, 100, &state).await;
+    assert!(matches!(&result, Err(archiver::ArchiverError::Permanent(_))));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+}
+
+#[tokio::test]
+async fn test_process_payload_duplicate_sequence_is_permanent() {
+    let state = setup_app_state("test_process_payload_duplicate_seq").await;
+    let (channel, user) = seed_chat_fixture(&state, "duplicate-seq").await;
+    let first = archiver_chat_message(
+        Uuid::new_v4(),
+        channel.id,
+        user.id,
+        &user.username,
+        Vec::new(),
+    );
+    let mut tx = state.db_pool.begin().await.unwrap();
+    sana::db::messages::insert_message(&mut tx, 200, &first)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let second = archiver_chat_message(
+        Uuid::new_v4(),
+        channel.id,
+        user.id,
+        &user.username,
+        Vec::new(),
+    );
+    let payload = serde_json::to_string(&ChannelEntry::Message(second)).unwrap();
+
+    let result = archiver::process_payload(&channel.name, &payload, 200, &state).await;
+    assert!(matches!(&result, Err(archiver::ArchiverError::Permanent(_))));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+}
+
+#[tokio::test]
+async fn test_process_payload_unknown_read_marker_is_permanent() {
+    let state = setup_app_state("test_process_payload_unknown_marker").await;
+    let (channel, user) = seed_chat_fixture(&state, "unknown-marker").await;
+    let payload = read_marker_payload(user.id, Uuid::new_v4());
+
+    let result = archiver::process_payload(&channel.name, &payload, 201, &state).await;
+    assert!(matches!(&result, Err(archiver::ArchiverError::Permanent(_))));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+}
+
+#[tokio::test]
+async fn test_orphan_message_with_attachments_is_acked_without_further_queries() {
+    let state = setup_app_state("test_process_payload_orphan").await;
+    sqlx::query("DROP TABLE attachments CASCADE")
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+    let message = archiver_chat_message(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "orphan",
+        vec![sana::messages::AttachmentMeta {
+            id: Uuid::new_v4(),
+            original_filename: "orphan.txt".to_string(),
+            file_size: 10,
+            mime_type: "text/plain".to_string(),
+        }],
+    );
+    let payload = serde_json::to_string(&ChannelEntry::Message(message)).unwrap();
+
+    let result = archiver::process_payload("orphan-channel", &payload, 202, &state).await;
+    assert!(result.is_ok(), "orphan should be skipped without another query: {:?}", result);
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Ack);
+}
+
+#[tokio::test]
+async fn test_read_marker_newer_then_older_does_not_move_backwards() {
+    let state = setup_app_state("test_read_marker_newer_first").await;
+    let (channel, user, older, newer) = seed_read_marker_fixture(&state, "newer-first").await;
+
+    let newer_result = archiver::process_payload(
+        &channel.name,
+        &read_marker_payload(user.id, newer.id),
+        302,
+        &state,
+    )
+    .await;
+    assert!(newer_result.is_ok());
+    let older_result = archiver::process_payload(
+        &channel.name,
+        &read_marker_payload(user.id, older.id),
+        303,
+        &state,
+    )
+    .await;
+    assert!(older_result.is_ok());
+
+    assert_eq!(last_read_id(&state, channel.id, user.id).await, Some(newer.id));
+}
+
+#[tokio::test]
+async fn test_read_marker_older_then_newer_moves_forward() {
+    let state = setup_app_state("test_read_marker_older_first").await;
+    let (channel, user, older, newer) = seed_read_marker_fixture(&state, "older-first").await;
+
+    let older_result = archiver::process_payload(
+        &channel.name,
+        &read_marker_payload(user.id, older.id),
+        304,
+        &state,
+    )
+    .await;
+    assert!(older_result.is_ok());
+    let newer_result = archiver::process_payload(
+        &channel.name,
+        &read_marker_payload(user.id, newer.id),
+        305,
+        &state,
+    )
+    .await;
+    assert!(newer_result.is_ok());
+
+    assert_eq!(last_read_id(&state, channel.id, user.id).await, Some(newer.id));
+}
+
+#[tokio::test]
+async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
+    let state = setup_app_state("test_archiver_nats_ack").await;
+    let channel_name = format!("nats-ack-{}", Uuid::new_v4());
+    let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
+    let durable_name = format!("test-archiver-ack-{}", Uuid::new_v4());
+    let subject = format!("topic.{}", sana::nats_util::encode(&channel_name));
+    let stream = state.jetstream.get_stream("SANA").await.unwrap();
+    stream
+        .get_or_create_consumer(
+            &durable_name,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(durable_name.clone()),
+                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::New,
+                filter_subject: subject.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    archiver::start_with_durable(state.clone(), durable_name.clone()).await;
+
+    let bad_payload = read_marker_payload(user.id, Uuid::new_v4());
+    let good_message = archiver_chat_message(
+        Uuid::new_v4(),
+        channel.id,
+        user.id,
+        &user.username,
+        Vec::new(),
+    );
+    let good_id = good_message.id;
+    let good_payload = serde_json::to_string(&ChannelEntry::Message(good_message)).unwrap();
+    state
+        .jetstream
+        .publish(subject.clone(), bad_payload.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    state
+        .jetstream
+        .publish(subject, good_payload.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+    let mut archived = false;
+    let mut pending = 1;
+    for _ in 0..50 {
+        let mut tx = state.db_pool.begin().await.unwrap();
+        let messages_in_db = sana::db::messages::get_messages(&mut tx, channel.id, 10, None, true)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        archived = messages_in_db.iter().any(|message| message.id == good_id);
+        pending = stream.consumer_info(&durable_name).await.unwrap().num_ack_pending;
+        if archived && pending == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(archived, "following valid message was not archived");
+    assert_eq!(pending, 0, "bad and good messages should both be acknowledged");
+}
+
 fn archiver_chat_message(
     id: Uuid,
     channel_id: Uuid,
@@ -241,4 +580,74 @@ fn archiver_chat_message(
         msg_type: MessageType::Chat,
         attachments,
     }
+}
+
+async fn seed_chat_fixture(state: &AppState, channel_name: &str) -> (Channel, users::User) {
+    let channel = Channel {
+        id: Uuid::new_v4(),
+        name: channel_name.to_string(),
+        is_private: false,
+        created_at: Utc::now(),
+    };
+    let mut tx = state.db_pool.begin().await.unwrap();
+    channels::insert_channel(&mut tx, &channel).await.unwrap();
+    let user = users::create_user(
+        &mut tx,
+        &format!("user-{}", Uuid::new_v4()),
+        "pw",
+    )
+    .await
+    .unwrap();
+    channels::join_channel(&mut tx, user.id, channel.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (channel, user)
+}
+
+fn read_marker_payload(user_id: Uuid, message_id: Uuid) -> String {
+    serde_json::to_string(&ChannelEntry::ReadMarker {
+        user_id,
+        message_id,
+    })
+    .unwrap()
+}
+
+async fn seed_read_marker_fixture(
+    state: &AppState,
+    channel_name: &str,
+) -> (Channel, users::User, ChatMessage, ChatMessage) {
+    let (channel, user) = seed_chat_fixture(state, channel_name).await;
+    let older = archiver_chat_message(
+        Uuid::new_v4(),
+        channel.id,
+        user.id,
+        &user.username,
+        Vec::new(),
+    );
+    let newer = archiver_chat_message(
+        Uuid::new_v4(),
+        channel.id,
+        user.id,
+        &user.username,
+        Vec::new(),
+    );
+    let mut tx = state.db_pool.begin().await.unwrap();
+    sana::db::messages::insert_message(&mut tx, 300, &older)
+        .await
+        .unwrap();
+    sana::db::messages::insert_message(&mut tx, 301, &newer)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (channel, user, older, newer)
+}
+
+async fn last_read_id(state: &AppState, channel_id: Uuid, user_id: Uuid) -> Option<Uuid> {
+    let mut tx = state.db_pool.begin().await.unwrap();
+    let result = sana::db::messages::get_last_message_read(&mut tx, channel_id, user_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    result
 }

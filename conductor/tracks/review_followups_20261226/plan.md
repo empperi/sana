@@ -49,19 +49,19 @@
 
 ## Phase 2 — Archiver and subscribe reliability
 
-- [ ] **TDD: archiver stream errors.** Extract a generic/injectable stream-processing helper in
+- [x] **TDD: archiver stream errors.** Extract a generic/injectable stream-processing helper in
   `src/logic/archiver.rs` so stream `Err` items can be unit-tested deterministically without NATS fault injection.
   Add tests first in `tests/archiver_tests.rs` for a stream item containing `Err`. Restructure
   `src/logic/archiver.rs` so stream errors are logged and trigger reconnect/retry rather than silently terminating
   the spawned task. Preserve the durable consumer and existing deliver-policy behavior.
-- [ ] **TDD: archiver database failures.** Extract pure error-classification (`ArchiverError::{Permanent,
+- [x] **TDD: archiver database failures.** Extract pure error-classification (`ArchiverError::{Permanent,
   Transient}`) and ack-decision helpers in `src/logic/archiver.rs`, plus an injectable handler/runner boundary so
   `begin`, query, and `commit` failures can be unit-tested without real Postgres fault injection (complementing
   integration tests in `tests/archiver_tests.rs`). Add tests first in `tests/archiver_tests.rs` for transient DB
   failures versus permanent malformed messages. Update `handle_message` and its caller in `src/logic/archiver.rs`
   to acknowledge permanent poison messages only, leave transient failures unacknowledged for redelivery, and
   preserve idempotent persistence.
-- [ ] **TDD: subscribe database errors.** Add tests first in `tests/ws_logic_tests.rs` for failures loading
+- [x] **TDD: subscribe database errors.** Add tests first in `tests/ws_logic_tests.rs` for failures loading
   `last_read_message_id` and message history. Reorder `handle_subscribe` (`src/logic/ws_logic.rs:103-147`) so DB
   reads run and return `Result<(), WsError>` before sending `ChannelEntry::Metadata` or spawning the forwarding
   task, instead of swallowing errors with `if let Ok(...)` and silently sending empty history. Keep
@@ -70,7 +70,7 @@
   would otherwise deadlock). Update `src/ws.rs:116-120` (`handle_socket`) so `active_subscriptions` is recorded
   only on `Ok(())` (allowing retries on the same socket), and failures emit STOMP `ERROR` via
   `format_stomp_error(&e.to_string(), None)` (mirroring `ensure_channel_verified` at `src/ws.rs:73-74`).
-- [ ] Conductor — User Manual Verification 'Phase 2' (Protocol in workflow.md): exercise malformed and transient
+- [~] Conductor — User Manual Verification 'Phase 2' (Protocol in workflow.md): exercise malformed and transient
   database failure scenarios; confirm transient archiver failures are not acknowledged, permanent malformed
   messages are handled, and subscribe failures emit `ERROR` and remain retryable while preserving `SUBSCRIBE`
   `RECEIPT` (so reconnect sync does not deadlock) rather than returning empty history. Run the focused archiver
@@ -92,6 +92,16 @@
   `frontend/src/main.rs:107,257`, `frontend/src/hooks/use_chat_websocket.rs:65,107`). Gate `AddPendingMessage` and
   `ClearPendingAttachments` on a successful local handoff. Keep the decision in business logic; do not let
   components mutate global state directly.
+- [ ] **TDD: retry failed channel subscriptions.** Add tests first in
+  `frontend/tests/websocket_service_tests.rs` and `frontend/tests/state_tests.rs` for a failed `SUBSCRIBE`
+  followed by a retry on the same socket. Update `frontend/src/logic.rs` (`finalize_channel_join`) and
+  `frontend/src/hooks/use_chat_websocket.rs` so `AddSubscribedChannel` is emitted only after the channel's
+  `Metadata` entry is received; a `RECEIPT` is also emitted on failure and is not a success signal. Retry with
+  bounded backoff while connected, prevent duplicate in-flight subscribes, and schedule retries explicitly.
+  `use_chat_websocket` depends only on `(channels, status)`, so clearing `subscribed_channels` alone will not
+  retrigger the effect; do not add it to dependencies without a delay, which could tightly loop while the database
+  is down. Coordinate with the `StompFrame::Error` task and preserve `RECEIPT` synchronization. Documentation only
+  in this follow-up.
 - [ ] **TDD: connection setup and reconnect state.** Extract/inject the `TimeoutFuture::new(500)` delay in
   `frontend/src/services/websocket.rs:173` (e.g. a `connection_loop_with_delay` helper accepting a delay closure or
   future) so native `#[tokio::test]` in `frontend/tests/websocket_service_tests.rs` can test
@@ -129,6 +139,9 @@
   and `frontend/tests/stomp_tests.rs` for accepted names containing colons and other non-control edge cases. Verify
   formatting and parsing across server and frontend. Do not duplicate the active correctness track's channel-name
   validation; change formatting only if a concrete failing round trip is demonstrated.
+- [ ] **TDD: retry unknown read markers across replicas.** Add a regression test with two replicas sharing one
+  durable consumer. Cover a read marker arriving before its message commits, then verify bounded retries with a
+  short delay before acknowledgement. Documentation only in this follow-up; do not implement the retry behavior.
 - [ ] Conductor — User Manual Verification 'Phase 4' (Protocol in workflow.md): exercise registration with a
   database lookup failure, expired/missing sessions, transient session-database failures, and destination names
   containing colons. Confirm the expected 500/401 behavior and successful round trips. Run the focused auth,

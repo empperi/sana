@@ -32,17 +32,34 @@ pub async fn insert_message(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum InsertMessageOutcome {
+    Inserted,
+    Skipped,
+}
+
 pub async fn insert_message_with_fk_check(
     tx: &mut Transaction<'_, Postgres>,
     seq: u64,
     msg: &ChatMessage,
-) -> Result<(), sqlx::Error> {
+) -> Result<InsertMessageOutcome, sqlx::Error> {
     match insert_message(tx, seq, msg).await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(InsertMessageOutcome::Inserted),
         Err(e) if is_foreign_key_violation(&e) => {
-            tracing::warn!("Orphan message {} skipped (FK violation).", seq);
-            Ok(())
-        },
+            let sqlstate = e
+                .as_database_error()
+                .and_then(|database_error| database_error.code())
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            tracing::warn!(
+                "Orphan message skipped seq={} channel={} SQLSTATE={}: {}",
+                seq,
+                msg.channel_id,
+                sqlstate,
+                e
+            );
+            Ok(InsertMessageOutcome::Skipped)
+        }
         Err(e) => Err(e),
     }
 }
@@ -165,10 +182,35 @@ pub async fn update_last_message_read(
     user_id: Uuid,
     message_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    let exists: (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1 AND channel_id = $2)",
+    )
+    .bind(message_id)
+    .bind(channel_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !exists.0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+
     sqlx::query(
-        "UPDATE user_channels 
-         SET last_message_read = $1 
-         WHERE channel_id = $2 AND user_id = $3"
+        "UPDATE user_channels AS uc
+         SET last_message_read = $1
+         WHERE uc.channel_id = $2 AND uc.user_id = $3
+           AND (
+               uc.last_message_read IS NULL
+               OR (
+                   SELECT current_message.seq
+                   FROM messages AS current_message
+                   WHERE current_message.id = uc.last_message_read
+                     AND current_message.channel_id = uc.channel_id
+               ) < (
+                   SELECT incoming_message.seq
+                   FROM messages AS incoming_message
+                   WHERE incoming_message.id = $1
+                     AND incoming_message.channel_id = uc.channel_id
+               )
+           )",
     )
     .bind(message_id)
     .bind(channel_id)
@@ -185,19 +227,14 @@ pub async fn update_last_message_read_by_name(
     user_id: Uuid,
     message_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE user_channels 
-         SET last_message_read = $1 
-         WHERE user_id = $2 
-           AND channel_id = (SELECT id FROM channels WHERE name = $3 LIMIT 1)"
-    )
-    .bind(message_id)
-    .bind(user_id)
-    .bind(channel_name)
-    .execute(&mut **tx)
-    .await?;
-
-    Ok(())
+    let channel_id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM channels WHERE name = $1")
+        .bind(channel_name)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(channel_id) = channel_id else {
+        return Ok(());
+    };
+    update_last_message_read(tx, channel_id, user_id, message_id).await
 }
 
 pub async fn get_last_message_read(

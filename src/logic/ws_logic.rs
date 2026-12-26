@@ -87,65 +87,80 @@ pub fn decide(command: StompCommand, ctx: &WsContext) -> Vec<WsAction> {
     actions
 }
 
-pub async fn handle_subscribe(channel_name: String, last_seen_seq: Option<u64>, user_id: Uuid, state: &AppState, tx_internal: &tokio::sync::mpsc::Sender<String>) {
+pub async fn handle_subscribe(
+    channel_name: String,
+    last_seen_seq: Option<u64>,
+    user_id: Uuid,
+    state: &AppState,
+    tx_internal: &tokio::sync::mpsc::Sender<String>,
+) -> Result<(), WsError> {
     tracing::info!("Subscribing to channel: {}", channel_name);
 
     if channel_name == "system.channels" {
         handle_system_subscribe(state, tx_internal).await;
-        return;
+        return Ok(());
     }
 
-    // 1. Fetch channel ID and last read message ID
+    // Subscribe before database reads so live messages are buffered while history is loaded.
+    let broadcast_tx = get_or_create_broadcast_channel(&channel_name, state);
+    let live_rx = broadcast_tx.subscribe();
+
     let channel_id = state.channel_ids.get(&channel_name).map(|r| *r.value());
     let mut last_read_message_id = None;
 
     if let Some(cid) = channel_id {
-        if let Ok(mut tx) = state.db_pool.begin().await {
-            if let Ok(last_read) = crate::db::messages::get_last_message_read(&mut tx, cid, user_id).await {
-                last_read_message_id = last_read;
-            }
-        }
+        let mut db_tx = state.db_pool.begin().await.map_err(|e| {
+            WsError::DatabaseError(format!("Failed to start last-read transaction: {}", e))
+        })?;
+        last_read_message_id = crate::db::messages::get_last_message_read(&mut db_tx, cid, user_id)
+            .await
+            .map_err(|e| {
+                WsError::DatabaseError(format!("Failed to load last read message: {}", e))
+            })?;
     }
 
-    // 2. Send Metadata message first
-    let metadata_entry = ChannelEntry::Metadata { last_read_message_id };
-    send_entry(&channel_name, metadata_entry, tx_internal).await;
-
-    // 3. Subscribe to broadcast FIRST to buffer live messages
-    let tx = get_or_create_broadcast_channel(&channel_name, state);
-    let live_rx = tx.subscribe();
-
-    // 4. Collect history
     let mut db_history = Vec::new();
     let mut last_db_seq = 0;
 
     if let Some(cid) = channel_id {
-        if let Ok(mut db_tx) = state.db_pool.begin().await {
-            if let Ok(msgs) = crate::db::messages::get_messages(&mut db_tx, cid, 100, None, true).await {
-                for msg in msgs {
-                    let seq = msg.seq;
-                    if let Some(s) = seq { last_db_seq = last_db_seq.max(s); }
-                    if should_send(seq, last_seen_seq) {
-                        match msg.msg_type {
-                            crate::messages::MessageType::Join => {
-                                db_history.push(ChannelEntry::UserJoined {
-                                    id: msg.id,
-                                    user_id: msg.user_id,
-                                    username: msg.user.clone(),
-                                    timestamp: msg.timestamp,
-                                });
-                            }
-                            crate::messages::MessageType::Chat => {
-                                db_history.push(ChannelEntry::Message(msg));
-                            }
-                        }
+        let mut db_tx = state.db_pool.begin().await.map_err(|e| {
+            WsError::DatabaseError(format!("Failed to start history transaction: {}", e))
+        })?;
+        let msgs = crate::db::messages::get_messages(&mut db_tx, cid, 100, None, true)
+            .await
+            .map_err(|e| {
+                WsError::DatabaseError(format!("Failed to load message history: {}", e))
+            })?;
+
+        for msg in msgs {
+            let seq = msg.seq;
+            if let Some(s) = seq {
+                last_db_seq = last_db_seq.max(s);
+            }
+            if should_send(seq, last_seen_seq) {
+                match msg.msg_type {
+                    crate::messages::MessageType::Join => {
+                        db_history.push(ChannelEntry::UserJoined {
+                            id: msg.id,
+                            user_id: msg.user_id,
+                            username: msg.user.clone(),
+                            timestamp: msg.timestamp,
+                        });
+                    }
+                    crate::messages::MessageType::Chat => {
+                        db_history.push(ChannelEntry::Message(msg));
                     }
                 }
             }
         }
     }
 
-    let mem_history: Vec<ChannelEntry> = state.message_store.get_entries(&channel_name)
+    let metadata_entry = ChannelEntry::Metadata { last_read_message_id };
+    send_entry(&channel_name, metadata_entry, tx_internal).await;
+
+    let mem_history: Vec<ChannelEntry> = state
+        .message_store
+        .get_entries(&channel_name)
         .into_iter()
         .filter(|entry| {
             let seq = match &entry {
@@ -158,11 +173,12 @@ pub async fn handle_subscribe(channel_name: String, last_seen_seq: Option<u64>, 
 
     let combined_history = merge_and_deduplicate(db_history, mem_history);
 
-    // 5. Send history in batches of 20
+    // Send history in batches of 20
     send_in_batches(&channel_name, combined_history, tx_internal).await;
 
-    // 6. Start forwarding buffered and future live messages
+    // Start forwarding buffered and future live messages only after setup succeeds.
     spawn_forwarding_task(channel_name, live_rx, tx_internal.clone());
+    Ok(())
 }
 
 pub fn merge_and_deduplicate(db_history: Vec<ChannelEntry>, mem_history: Vec<ChannelEntry>) -> Vec<ChannelEntry> {
@@ -225,6 +241,13 @@ fn format_stomp_message(channel_name: &str, entry: &ChannelEntry, json: &str) ->
 pub fn format_stomp_error(message: &str, receipt_id: Option<&str>) -> String {
     let receipt_header = receipt_id.map(|r| format!("receipt-id:{}\n", r)).unwrap_or_default();
     format!("ERROR\n{}message:{}\n\n{}\0", receipt_header, message, message)
+}
+
+pub fn format_subscribe_error(message: &str, destination: &str) -> String {
+    format!(
+        "ERROR\ndestination:{}\nmessage:{}\n\n{}\0",
+        destination, message, message
+    )
 }
 
 fn spawn_forwarding_task(channel_name: String, mut rx: tokio::sync::broadcast::Receiver<String>, tx_internal: tokio::sync::mpsc::Sender<String>) {
