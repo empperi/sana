@@ -465,15 +465,8 @@ async fn test_registration_rolls_back_when_session_creation_fails() {
 
 #[tokio::test]
 async fn test_registration_lookup_database_error_has_no_user_or_cookie() {
-    let db_name = "sana_test_registration_lookup_error";
-    let ctx = TestContext::new(db_name).await;
+    let ctx = TestContext::new("sana_test_registration_lookup_error").await;
     let config = Config::load(None);
-    let verification_url = config
-        .database_url
-        .rsplit_once('/')
-        .map(|(base, _)| format!("{base}/{db_name}"))
-        .unwrap();
-    let verification_pool = sqlx::PgPool::connect(&verification_url).await.unwrap();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
     let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
@@ -482,7 +475,10 @@ async fn test_registration_lookup_database_error_has_no_user_or_cookie() {
         cookie_key: Key::generate(),
         config,
     });
-    app_state.db_pool.close().await;
+    sqlx::query("ALTER TABLE users RENAME TO users_unavailable")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
 
     let payload = serde_json::json!({
         "username": "lookup_error_user",
@@ -499,12 +495,16 @@ async fn test_registration_lookup_database_error_has_no_user_or_cookie() {
         )
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE users_unavailable RENAME TO users")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!response.headers().contains_key("Set-Cookie"));
 
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
         .bind("lookup_error_user")
-        .fetch_one(&verification_pool)
+        .fetch_one(&ctx.pool)
         .await
         .unwrap();
     assert_eq!(user_count, 0);
