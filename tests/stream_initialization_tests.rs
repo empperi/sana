@@ -32,6 +32,11 @@ fn test_existing_stream_behind_database_is_rejected() {
     ));
     assert_eq!(validate_existing_stream(Some(175), 175), Ok(()));
     assert_eq!(validate_existing_stream(None, 0), Ok(()));
+    let message = validate_existing_stream(Some(175), 174)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("recreate"));
+    assert!(message.contains("restore"));
 }
 
 #[tokio::test]
@@ -56,6 +61,8 @@ async fn test_existing_stream_behind_database_is_refused() {
     .unwrap_err();
 
     assert!(error.to_string().contains("behind database maximum"));
+    assert!(error.to_string().contains("recreate"));
+    jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
@@ -122,7 +129,7 @@ async fn test_new_stream_archives_all_200_messages_after_sequence_175() {
     archiver::start_with_durable_and_stream(
         state,
         format!("test-archiver-{}", Uuid::new_v4()),
-        stream_name,
+        stream_name.clone(),
         subject_prefix.clone(),
     )
     .await;
@@ -138,6 +145,7 @@ async fn test_new_stream_archives_all_200_messages_after_sequence_175() {
 
     let sequences = wait_for_new_sequences(&ctx.pool, channel.id, 175, 200).await;
     assert_eq!(sequences, (176..=375).collect::<Vec<i64>>());
+    jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
@@ -156,6 +164,7 @@ async fn test_archiver_recovers_when_stream_disappears() {
     )
     .await;
 
+    wait_for_stream(&jetstream, &stream_name).await;
     publish_messages(
         &jetstream,
         &subject_prefix,
@@ -181,6 +190,7 @@ async fn test_archiver_recovers_when_stream_disappears() {
 
     let sequences = wait_for_new_sequences(&ctx.pool, channel.id, 2, 1).await;
     assert_eq!(sequences, vec![3]);
+    jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 async fn wait_for_stream(jetstream: &async_nats::jetstream::Context, stream_name: &str) {

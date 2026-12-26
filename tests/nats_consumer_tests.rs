@@ -9,25 +9,29 @@ use uuid::Uuid;
 use chrono::Utc;
 use crate::db::common::TestContext;
 
-async fn setup_app_state(db_name: &str) -> AppState {
+async fn setup_app_state(db_name: &str) -> (AppState, String, String) {
     let ctx = TestContext::new(db_name).await;
     let config = Config::new();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
-    
-    // Ensure stream exists
+    let stream_name = format!("test-stream-{}", Uuid::new_v4());
+    let subject_prefix = format!("test-{}", Uuid::new_v4());
     jetstream.get_or_create_stream(async_nats::jetstream::stream::Config {
-        name: "SANA".to_string(),
-        subjects: vec!["topic.>".to_string()],
+        name: stream_name.clone(),
+        subjects: vec![format!("{subject_prefix}.>")],
         ..Default::default()
     }).await.unwrap();
 
-    AppState::new(nats_client, jetstream, ctx.pool)
+    (
+        AppState::new(nats_client, jetstream, ctx.pool),
+        stream_name,
+        subject_prefix,
+    )
 }
 
 #[tokio::test]
 async fn test_nats_broadcast_relay() {
-    let state = setup_app_state("test_nats_relay").await;
+    let (state, stream_name, subject_prefix) = setup_app_state("test_nats_relay").await;
     let channel_name = format!("relay-test-{}", Uuid::new_v4());
     
     // 1. Create broadcast channel in state
@@ -35,7 +39,12 @@ async fn test_nats_broadcast_relay() {
     state.channels.insert(channel_name.clone(), tx);
     
     // 2. Start subscriber
-    nats::start_nats_subscriber(state.clone()).await;
+    nats::start_nats_subscriber_with_stream(
+        state.clone(),
+        stream_name.clone(),
+        subject_prefix.clone(),
+    )
+    .await;
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
     
     // 3. Publish to NATS
@@ -53,7 +62,7 @@ async fn test_nats_broadcast_relay() {
     };
     let entry = ChannelEntry::Message(chat_msg);
     let payload = serde_json::to_string(&entry).unwrap();
-    let subject = format!("topic.{}", sana::nats_util::encode(&channel_name));
+    let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
     
     state.jetstream.publish(subject, payload.into()).await.unwrap().await.unwrap();
     
@@ -67,18 +76,24 @@ async fn test_nats_broadcast_relay() {
     } else {
         panic!("Expected Message entry");
     }
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
 async fn test_nats_system_channel_relay() {
-    let state = setup_app_state("test_nats_sys_relay").await;
+    let (state, stream_name, subject_prefix) = setup_app_state("test_nats_sys_relay").await;
     
     // 1. Ensure system.channels exists
     let (tx, mut rx) = tokio::sync::broadcast::channel(100);
     state.channels.insert("system.channels".to_string(), tx);
     
     // 2. Start subscriber
-    nats::start_nats_subscriber(state.clone()).await;
+    nats::start_nats_subscriber_with_stream(
+        state.clone(),
+        stream_name.clone(),
+        subject_prefix.clone(),
+    )
+    .await;
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
     
     // 3. Publish new channel to NATS
@@ -90,7 +105,7 @@ async fn test_nats_system_channel_relay() {
     };
     let payload = serde_json::to_string(&new_channel).unwrap();
     
-    state.jetstream.publish("topic.system.channels", payload.into()).await.unwrap().await.unwrap();
+    state.jetstream.publish(format!("{subject_prefix}.system.channels"), payload.into()).await.unwrap().await.unwrap();
     
     // 4. Verify reception and state update
     let received_raw = tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
@@ -103,4 +118,5 @@ async fn test_nats_system_channel_relay() {
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     assert!(state.channel_ids.contains_key(&new_channel.name));
     assert_eq!(*state.channel_ids.get(&new_channel.name).unwrap(), new_channel.id);
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
 }

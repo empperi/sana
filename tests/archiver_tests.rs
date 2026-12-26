@@ -16,13 +16,6 @@ async fn setup_app_state(db_name: &str) -> AppState {
     let config = Config::new();
     let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
     let jetstream = async_nats::jetstream::new(nats_client.clone());
-    
-    // Ensure stream exists
-    jetstream.get_or_create_stream(async_nats::jetstream::stream::Config {
-        name: "SANA".to_string(),
-        subjects: vec!["topic.>".to_string()],
-        ..Default::default()
-    }).await.unwrap();
 
     AppState::new(nats_client, jetstream, ctx.pool)
 }
@@ -55,7 +48,8 @@ async fn test_archiver_message_persistence() {
     tx.commit().await.unwrap();
     
     // 2. Start archiver
-    archiver::start_with_durable(state.clone(), durable_name).await;
+    let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    start_test_archiver(&state, durable_name, stream_name.clone(), subject_prefix.clone()).await;
     
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
     
@@ -74,7 +68,7 @@ async fn test_archiver_message_persistence() {
     };
     let entry = ChannelEntry::Message(chat_msg);
     let payload = serde_json::to_string(&entry).unwrap();
-    let subject = format!("topic.{}", sana::nats_util::encode(&channel_name));
+    let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
     
     state.jetstream.publish(subject, payload.into()).await.unwrap().await.unwrap();
     
@@ -91,6 +85,7 @@ async fn test_archiver_message_persistence() {
     }
     
     assert!(found, "Message was not archived to database");
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
@@ -99,7 +94,8 @@ async fn test_archiver_system_channel() {
     let state = setup_app_state("test_archiver_system").await;
     let durable_name = format!("test-archiver-sys-{}", Uuid::new_v4());
     
-    archiver::start_with_durable(state.clone(), durable_name).await;
+    let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    start_test_archiver(&state, durable_name, stream_name.clone(), subject_prefix.clone()).await;
     
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
@@ -111,7 +107,7 @@ async fn test_archiver_system_channel() {
     };
     let payload = serde_json::to_string(&new_channel).unwrap();
     
-    state.jetstream.publish("topic.system.channels", payload.into()).await.unwrap().await.unwrap();
+    state.jetstream.publish(format!("{subject_prefix}.system.channels"), payload.into()).await.unwrap().await.unwrap();
     
     let mut found = false;
     for _ in 0..20 {
@@ -126,6 +122,7 @@ async fn test_archiver_system_channel() {
     }
     
     assert!(found, "System channel was not archived to database");
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
@@ -173,7 +170,8 @@ async fn test_archiver_commits_message_when_attachment_is_already_claimed() {
     assert!(rejected.is_empty());
     tx.commit().await.unwrap();
 
-    archiver::start_with_durable(state.clone(), durable_name).await;
+    let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    start_test_archiver(&state, durable_name, stream_name.clone(), subject_prefix.clone()).await;
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
     let second_msg = archiver_chat_message(
@@ -184,7 +182,7 @@ async fn test_archiver_commits_message_when_attachment_is_already_claimed() {
         vec![attachment.clone()],
     );
     let payload = serde_json::to_string(&ChannelEntry::Message(second_msg)).unwrap();
-    let subject = format!("topic.{}", sana::nats_util::encode(&channel_name));
+    let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
     state.jetstream.publish(subject, payload.into()).await.unwrap().await.unwrap();
 
     let mut found = false;
@@ -221,6 +219,7 @@ async fn test_archiver_commits_message_when_attachment_is_already_claimed() {
     tx.commit().await.unwrap();
     assert!(first_linked.is_some());
     assert!(second_linked.is_none());
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
@@ -502,8 +501,9 @@ async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
     let channel_name = format!("nats-ack-{}", Uuid::new_v4());
     let (channel, user) = seed_chat_fixture(&state, &channel_name).await;
     let durable_name = format!("test-archiver-ack-{}", Uuid::new_v4());
-    let subject = format!("topic.{}", sana::nats_util::encode(&channel_name));
-    let stream = state.jetstream.get_stream("SANA").await.unwrap();
+    let (stream_name, subject_prefix) = create_test_stream(&state).await;
+    let subject = format!("{subject_prefix}.{}", sana::nats_util::encode(&channel_name));
+    let stream = state.jetstream.get_stream(&stream_name).await.unwrap();
     stream
         .get_or_create_consumer(
             &durable_name,
@@ -516,7 +516,7 @@ async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
         )
         .await
         .unwrap();
-    archiver::start_with_durable(state.clone(), durable_name.clone()).await;
+    start_test_archiver(&state, durable_name.clone(), stream_name.clone(), subject_prefix.clone()).await;
 
     let bad_payload = read_marker_payload(user.id, Uuid::new_v4());
     let good_message = archiver_chat_message(
@@ -560,6 +560,37 @@ async fn test_bad_read_marker_is_acked_and_following_message_is_archived() {
     }
     assert!(archived, "following valid message was not archived");
     assert_eq!(pending, 0, "bad and good messages should both be acknowledged");
+    state.jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+async fn create_test_stream(state: &AppState) -> (String, String) {
+    let stream_name = format!("test-stream-{}", Uuid::new_v4());
+    let subject_prefix = format!("test-{}", Uuid::new_v4());
+    state
+        .jetstream
+        .get_or_create_stream(async_nats::jetstream::stream::Config {
+            name: stream_name.clone(),
+            subjects: vec![format!("{subject_prefix}.>")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (stream_name, subject_prefix)
+}
+
+async fn start_test_archiver(
+    state: &AppState,
+    durable_name: String,
+    stream_name: String,
+    subject_prefix: String,
+) {
+    archiver::start_with_durable_and_stream(
+        state.clone(),
+        durable_name,
+        stream_name,
+        subject_prefix,
+    )
+    .await;
 }
 
 fn archiver_chat_message(

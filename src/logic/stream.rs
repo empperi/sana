@@ -26,7 +26,8 @@ impl std::fmt::Display for SequenceError {
                 stream_last,
             } => write!(
                 f,
-                "stream last sequence {stream_last} is behind database maximum {database_max}"
+                "stream last sequence {stream_last} is behind database maximum {database_max}; \
+                 recreate the stream after database maximum {database_max} or restore the missing messages"
             ),
         }
     }
