@@ -7,7 +7,12 @@ use std::future::Future;
 use std::time::Duration;
 
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(2);
-pub const READ_MARKER_RETRY_DELAY: Duration = Duration::from_millis(100);
+pub const READ_MARKER_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 pub const READ_MARKER_MAX_DELIVERIES: i64 = 5;
 
 /// A message-processing failure and its acknowledgement classification.
@@ -32,14 +37,14 @@ impl std::fmt::Display for ArchiverError {
 pub enum AckDecision {
     Ack,
     Redeliver,
-    Nak(Duration),
+    Nak,
 }
 
 /// Returns whether a successful or permanently failed message should be acknowledged.
 pub fn ack_decision(result: &Result<(), ArchiverError>) -> AckDecision {
     match result {
         Ok(()) | Err(ArchiverError::Permanent(_)) => AckDecision::Ack,
-        Err(ArchiverError::MessageNotFound) => AckDecision::Nak(READ_MARKER_RETRY_DELAY),
+        Err(ArchiverError::MessageNotFound) => AckDecision::Nak,
         Err(ArchiverError::Transient(_)) => AckDecision::Redeliver,
     }
 }
@@ -292,6 +297,7 @@ async fn handle_message(
         }
     };
     let sequence = info.stream_sequence;
+    let delivered = info.delivered;
 
     let _ = run_with_ack(
         || async {
@@ -327,8 +333,7 @@ async fn handle_message(
                 AckDecision::Ack => {
                     let _ = message.ack().await;
                 }
-                AckDecision::Nak(delay) => {
-                    let delivered = message.info().map(|info| info.delivered).unwrap_or(0);
+                AckDecision::Nak => {
                     if delivered >= READ_MARKER_MAX_DELIVERIES {
                         tracing::error!(
                             "Archiver: read marker message {} still missing after {} deliveries; acknowledging",
@@ -337,6 +342,7 @@ async fn handle_message(
                         );
                         let _ = message.ack().await;
                     } else {
+                        let delay = READ_MARKER_RETRY_DELAYS[(delivered - 1) as usize];
                         let _ = message.ack_with(AckKind::Nak(Some(delay))).await;
                     }
                 }

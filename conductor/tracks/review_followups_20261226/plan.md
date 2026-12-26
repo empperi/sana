@@ -174,8 +174,9 @@ Any retry for those paths requires separate approval.
   containing colons and other non-control edge cases. Verify formatting and parsing across server and frontend.
   Do not duplicate the active correctness track's channel-name validation.
 - [x] **TDD: retry unknown read markers across replicas.** Implement the retry behavior in this phase. Only when
-  the message does not exist yet, use `AckKind::Nak(Some(delay))` and `message.info().delivered`; after 5
-  deliveries, log and ack. Use no in-process counter and no sleep in the handler. Older markers, missing channels,
+  the message does not exist yet, use `AckKind::Nak(Some(delay))` and the already extracted `info.delivered`;
+  use delays of 250 ms, 500 ms, 1 s and 2 s, then log and ack after 5 deliveries. Use no in-process counter and
+  no sleep in the handler. Older markers, missing channels,
   and non-members are acked at once. Database outages stay unacknowledged as today. Add a regression test with
   two archivers on one durable consumer covering a marker arriving before its message commits.
 - [ ] Conductor — User Manual Verification 'Phase 4' (Protocol in workflow.md): exercise the auth-check retry and

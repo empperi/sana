@@ -422,9 +422,15 @@ async fn test_process_payload_unknown_read_marker_is_retryable() {
 
     let result = archiver::process_payload(&channel.name, &payload, 201, &state).await;
     assert!(matches!(&result, Err(archiver::ArchiverError::MessageNotFound)));
+    assert_eq!(archiver::ack_decision(&result), archiver::AckDecision::Nak);
     assert_eq!(
-        archiver::ack_decision(&result),
-        archiver::AckDecision::Nak(archiver::READ_MARKER_RETRY_DELAY)
+        archiver::READ_MARKER_RETRY_DELAYS,
+        [
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+        ]
     );
 }
 
@@ -603,6 +609,7 @@ async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer()
         .await;
     }
 
+    let marker_published_at = tokio::time::Instant::now();
     let target_id = Uuid::new_v4();
     let marker = read_marker_payload(user.id, target_id);
     state
@@ -624,6 +631,10 @@ async fn test_read_marker_retries_across_two_archivers_on_one_durable_consumer()
     }
     assert!(redelivered, "unknown read marker was not retried");
 
+    let archive_at = marker_published_at + std::time::Duration::from_secs(1);
+    if tokio::time::Instant::now() < archive_at {
+        tokio::time::sleep_until(archive_at).await;
+    }
     let message = archiver_chat_message(target_id, channel.id, user.id, &user.username, Vec::new());
     sqlx::query(
         "INSERT INTO messages (id, channel_id, user_id, seq, content, created_at, msg_type) \
