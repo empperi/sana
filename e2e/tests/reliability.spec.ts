@@ -62,9 +62,7 @@ test('subscribe recovers after a 40-second database outage without reload', asyn
         0,
         40_000 - (Date.now() - outageStartedAt),
       );
-      const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, remainingOutage);
-      await promise;
+      await new Promise<void>((resolve) => setTimeout(resolve, remainingOutage));
       recoveryStart = frames.length;
     } finally {
       if (outageActive) {
