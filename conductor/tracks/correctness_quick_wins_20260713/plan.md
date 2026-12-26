@@ -84,10 +84,11 @@ Each phase below is independent — implement in order but commit per phase.
 - [ ] Task: Use it in `create_channel` (`src/channels.rs`) → 400 with `ErrorResponse` JSON on violation. Note the
   handler currently returns bare `StatusCode` errors; switch its error type to `(StatusCode, Json<ErrorResponse>)`
   like `auth.rs`.
-- [ ] Task: Map SQLSTATE `23505` to `409`: add a small helper `is_unique_violation(&sqlx::Error) -> bool` next to
-  `is_foreign_key_violation` (`src/db/messages.rs` — or move both into a shared `db` util), and use it in
-  `create_channel` and `register`. Integration tests: create the same channel name twice → second is 409;
-  register the same username twice → second is 409.
+- [ ] Task: Map SQLSTATE `23505` to `409` for `create_channel`: add a small helper
+  `is_unique_violation(&sqlx::Error) -> bool` next to `is_foreign_key_violation` (`src/db/messages.rs` — or move
+  both into a shared `db` util). Integration test: create the same channel name twice → second is 409. The
+  `register` username race fix and its simultaneous-registration test are owned by
+  `conductor/tracks/review_followups_20261226/plan.md` Phase 4; do not duplicate them here.
 - [ ] Task: Validate `limit` (1..=1000) in `get_channel_messages` → 400 otherwise. Extend
   `tests/channel_messages_api_tests.rs` with `limit=0`.
 - [ ] Task: Conductor — User Manual Verification 'Phase 4' (Protocol in workflow.md).

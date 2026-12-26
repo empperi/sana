@@ -10,6 +10,8 @@ use axum_extra::extract::{cookie::{Cookie, Key, SameSite}, SignedCookieJar};
 use serde::{Deserialize, Serialize};
 use crate::state::{AppState, CombinedState};
 use crate::db::users;
+use crate::db::sessions as db_sessions;
+use chrono::Utc;
 use crate::logic::sessions;
 use bcrypt::{hash, verify, DEFAULT_COST};
 use uuid::Uuid;
@@ -91,6 +93,14 @@ fn set_session_cookie(jar: SignedCookieJar, session_id: Uuid, cookie_secure: boo
     jar.add(cookie)
 }
 
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .map(|code| code.to_string())
+        .is_some_and(|code| code == "23505")
+}
+
 async fn register(
     State(state): State<CombinedState>,
     jar: SignedCookieJar,
@@ -107,22 +117,41 @@ async fn register(
 
     let mut tx = state.app.db_pool.begin().await.map_err(internal_error)?;
 
-    if let Ok(Some(_)) = users::get_user_by_username(&mut tx, &payload.username).await {
+    if users::get_user_by_username(&mut tx, &payload.username)
+        .await
+        .map_err(internal_error)?
+        .is_some()
+    {
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorResponse { error: "Username already exists".to_string() }),
         ));
     }
 
-    let user = users::create_user(&mut tx, &payload.username, &hashed_password).await.map_err(internal_error)?;
+    let user = match users::create_user(&mut tx, &payload.username, &hashed_password).await {
+        Ok(user) => user,
+        Err(error) if is_unique_violation(&error) => {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse { error: "Username already exists".to_string() }),
+            ));
+        }
+        Err(error) => return Err(internal_error(error)),
+    };
     
     let general_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
     crate::db::channels::join_channel(&mut tx, user.id, general_id).await.map_err(internal_error)?;
 
+    let session = db_sessions::create_session(
+        &mut tx,
+        user.id,
+        Utc::now() + sessions::SESSION_LIFETIME,
+    )
+    .await
+    .map_err(internal_error)?;
     tx.commit().await.map_err(internal_error)?;
 
-    let session_id = sessions::start_session(&state.app.db_pool, user.id).await.map_err(internal_error)?;
-    let updated_jar = set_session_cookie(jar, session_id, state.config.cookie_secure);
+    let updated_jar = set_session_cookie(jar, session.id, state.config.cookie_secure);
 
     Ok((
         updated_jar,

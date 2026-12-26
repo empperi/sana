@@ -347,6 +347,115 @@ async fn test_expired_session_returns_401() {
 }
 
 #[tokio::test]
+async fn test_simultaneous_registration_same_username_has_one_conflict() {
+    let ctx = TestContext::new("sana_test_simultaneous_registration").await;
+    common::seed_general_channel(&ctx.pool).await;
+    let config = Config::load(None);
+    let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
+    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
+    let app = create_router(CombinedState {
+        app: app_state,
+        cookie_key: Key::generate(),
+        config,
+    });
+    let payload = serde_json::json!({
+        "username": "simultaneous_user",
+        "password": "password123"
+    });
+    let make_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/register")
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap()
+    };
+
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(make_request()),
+        app.clone().oneshot(make_request())
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let statuses = [first.status(), second.status()];
+    assert!(statuses.contains(&StatusCode::OK), "statuses: {statuses:?}");
+    assert!(statuses.contains(&StatusCode::CONFLICT), "statuses: {statuses:?}");
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
+        .bind("simultaneous_user")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let session_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.username = $1",
+    )
+    .bind("simultaneous_user")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let membership_count: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM user_channels uc JOIN users u ON u.id = uc.user_id ",
+        "WHERE u.username = $1 AND uc.channel_id = '00000000-0000-0000-0000-000000000001'"
+    ))
+    .bind("simultaneous_user")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(user_count, 1);
+    assert_eq!(session_count, 1);
+    assert_eq!(membership_count, 1);
+}
+
+#[tokio::test]
+async fn test_registration_rolls_back_when_session_creation_fails() {
+    let ctx = TestContext::new("sana_test_registration_atomic_rollback").await;
+    common::seed_general_channel(&ctx.pool).await;
+    sqlx::query("DROP TABLE sessions").execute(&ctx.pool).await.unwrap();
+    let config = Config::load(None);
+    let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
+    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
+    let app = create_router(CombinedState {
+        app: app_state,
+        cookie_key: Key::generate(),
+        config,
+    });
+    let payload = serde_json::json!({
+        "username": "atomic_rollback_user",
+        "password": "password123"
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
+        .bind("atomic_rollback_user")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let membership_count: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM user_channels uc JOIN users u ON u.id = uc.user_id ",
+        "WHERE u.username = $1"
+    ))
+    .bind("atomic_rollback_user")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(user_count, 0);
+    assert_eq!(membership_count, 0);
+}
+
+#[tokio::test]
 async fn test_login_cookie_attributes() {
     let ctx = TestContext::new("sana_test_login_cookie_attr").await;
     common::seed_general_channel(&ctx.pool).await;
