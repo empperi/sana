@@ -180,6 +180,40 @@ async fn test_concurrent_validation_cannot_resurrect_logged_out_session() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_other_user_logout_does_not_invalidate_validation() {
+    let (ctx, state) = setup_app_state("sana_test_other_user_logout").await;
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let user_a = users::create_user(&mut tx, "validation_user_a", "pass").await.unwrap();
+    let user_b = users::create_user(&mut tx, "validation_user_b", "pass").await.unwrap();
+    tx.commit().await.unwrap();
+
+    for round in 0..300 {
+        let session_a = sessions::start_session(&ctx.pool, user_a.id).await.unwrap();
+        let session_b = sessions::start_session(&ctx.pool, user_b.id).await.unwrap();
+        let mut validations = Vec::new();
+        for _ in 0..4 {
+            let validation_state = state.clone();
+            validations.push(tokio::spawn(async move {
+                sessions::validate(&validation_state, session_a).await
+            }));
+        }
+        let logout_state = state.clone();
+        let logout = tokio::spawn(async move {
+            sessions::end_session(&logout_state, session_b).await
+        });
+
+        for validation in validations {
+            assert_eq!(
+                validation.await.unwrap().unwrap(),
+                Some(user_a.id),
+                "user A validation failed in round {round}"
+            );
+        }
+        logout.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_concurrent_validations_do_not_queue_during_database_outage() {
     let (ctx, state) = setup_app_state("sana_test_validation_outage_concurrency").await;

@@ -53,7 +53,6 @@ pub async fn validate(
             );
             if state.logout_counter.load(Ordering::SeqCst) != logout_counter {
                 state.session_cache.remove(&session_id);
-                return Ok(None);
             }
             Ok(Some(session.user_id))
         }
