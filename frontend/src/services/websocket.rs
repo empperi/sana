@@ -768,6 +768,10 @@ impl SubscriptionHandler {
         if !self.retry_active.get() {
             return;
         }
+        self.on_failure.emit((
+            schedule.request.channel.clone(),
+            schedule.message.clone(),
+        ));
         let mut retry_tx = self.retry_tx.clone();
         let retry_active = self.retry_active.clone();
         spawn_local(async move {

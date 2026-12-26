@@ -33,6 +33,7 @@ fn test_error_waits_for_receipt_then_schedules_retry() {
     assert_eq!(schedule.request.frame, request("general", "r1").frame);
     assert_eq!(schedule.attempt, 1);
     assert_eq!(schedule.delay_ms, 1000);
+    assert_eq!(schedule.message, "failed");
     assert!(!manager.is_subscribed("general"));
 }
 

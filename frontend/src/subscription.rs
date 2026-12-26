@@ -15,6 +15,7 @@ pub struct RetrySchedule {
     pub request: SubscriptionRequest,
     pub delay_ms: u32,
     pub attempt: u32,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +141,7 @@ impl SubscriptionManager {
                         SubscriptionOutcome::Failed { channel, message },
                     )
                 } else {
-                    let outcome = next.fail(channel, request);
+                    let outcome = next.fail(channel, request, message);
                     (next, outcome)
                 }
             }
@@ -204,6 +205,7 @@ impl SubscriptionManager {
         &mut self,
         channel: String,
         request: SubscriptionRequest,
+        message: String,
     ) -> SubscriptionOutcome {
         self.subscribed.remove(&channel);
         let attempt = self.attempts.get(&channel).copied().unwrap_or(0).saturating_add(1);
@@ -213,6 +215,7 @@ impl SubscriptionManager {
             request,
             delay_ms: retry_delay(attempt),
             attempt,
+            message,
         })
     }
 }
