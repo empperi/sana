@@ -342,7 +342,12 @@ async fn handle_message(
                         );
                         let _ = message.ack().await;
                     } else {
-                        let delay = READ_MARKER_RETRY_DELAYS[(delivered - 1) as usize];
+                        let delay = usize::try_from(delivered.saturating_sub(1))
+                            .ok()
+                            .and_then(|index| READ_MARKER_RETRY_DELAYS.get(index))
+                            .copied()
+                            .or_else(|| READ_MARKER_RETRY_DELAYS.last().copied())
+                            .unwrap_or_default();
                         let _ = message.ack_with(AckKind::Nak(Some(delay))).await;
                     }
                 }
