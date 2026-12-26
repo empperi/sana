@@ -151,7 +151,7 @@ fn with_retention_limits(
     Ok(stream_config)
 }
 
-fn stream_update_error(error: CreateStreamError) -> anyhow::Error {
+pub fn stream_update_error(error: CreateStreamError) -> anyhow::Error {
     if is_insufficient_storage_error(&error) {
         anyhow!(
             "STREAM_MAX_BYTES exceeds NATS storage quota (error 10047: insufficient storage resources available); lower STREAM_MAX_BYTES or give NATS more storage: {error}"

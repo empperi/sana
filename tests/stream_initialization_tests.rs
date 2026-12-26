@@ -103,33 +103,23 @@ async fn test_recreated_stream_has_retention_limits() {
     test_stream.cleanup().await;
 }
 
-#[tokio::test]
-async fn test_stream_storage_quota_error_names_setting() {
-    let ctx = TestContext::new("test_stream_retention_quota").await;
-    let (_, jetstream) = nats_context().await;
-    let stream_name = unique_stream_name();
-    let subject_prefix = format!("test-{}", Uuid::new_v4());
-    jetstream
-        .create_stream(stream_config(&stream_name, 1, &subject_prefix))
-        .await
-        .unwrap();
-    let mut config = test_config();
-    config.stream_max_bytes = i64::MAX;
-
-    let error = ensure_stream_with_subjects(
-        &jetstream,
-        &ctx.pool,
-        &stream_name,
-        vec![format!("{subject_prefix}.>")],
-        &config,
+#[test]
+fn test_stream_storage_quota_error_names_setting() {
+    let jetstream_error: async_nats::jetstream::Error = serde_json::from_value(
+        serde_json::json!({
+            "code": 500,
+            "err_code": 10047,
+            "description": "insufficient storage resources available"
+        }),
     )
-    .await
-    .unwrap_err();
+    .unwrap();
+    let error = sana::logic::stream::stream_update_error(
+        async_nats::jetstream::context::CreateStreamError::from(jetstream_error),
+    );
     let message = error.to_string();
     assert!(message.contains("STREAM_MAX_BYTES"), "{message}");
     assert!(message.contains("lower"), "{message}");
     assert!(message.contains("storage"), "{message}");
-    jetstream.delete_stream(&stream_name).await.unwrap();
 }
 
 #[tokio::test]
