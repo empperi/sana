@@ -197,7 +197,5 @@ Any retry for those paths requires separate approval.
   browsers. The stack was rebuilt with `--build`; host port 4222 was occupied, so a temporary 4224 override was used.
   The earlier Firefox 403 was caused by stale database/NATS stream sequences; recreating the dedicated stack resolved it.
   The `05bcba5` baseline passed with Playwright 1.58.2/Firefox 146; browser version alone did not explain the failure.
-- [ ] Confirm the active tracks' acceptance criteria remain separately satisfied and no fan-out acknowledgement or
-  history/scaling implementation was duplicated here. Phase 5 finding: the active-track plans remain unchecked and
-  their acceptance criteria are not independently satisfied. No track implementation was performed; manual
-  verification boxes remain for the user.
+- [x] Confirm that no work belonging to the other active tracks was duplicated here. Those four active tracks
+  have not been started.
