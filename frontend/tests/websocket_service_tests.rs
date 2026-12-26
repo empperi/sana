@@ -1,7 +1,7 @@
 use frontend::services::websocket::*;
 use std::rc::Rc;
 use std::cell::RefCell;
-use futures::{sink::Sink, task::{Context, Poll}, Stream};
+use futures::{sink::Sink, task::{Context, Poll}, Stream, SinkExt};
 use gloo_net::websocket::{Message, WebSocketError};
 use std::pin::Pin;
 use std::collections::VecDeque;
@@ -158,22 +158,45 @@ async fn test_immediate_close_before_stability_interval_fails() {
 }
 
 #[tokio::test]
-async fn test_connection_after_stability_interval_is_stable() {
-    let outcome = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        run_connection_loop(
-            MockRead::new(vec![connected_frame()], true),
+async fn test_connection_stays_alive_after_stability_interval_until_stream_closes() {
+    let (mut read_tx, read_rx) =
+        futures::channel::mpsc::unbounded::<Result<Message, WebSocketError>>();
+    read_tx.unbounded_send(Ok(connected_frame())).unwrap();
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let finished = Rc::new(Cell::new(false));
+    let loop_finished = finished.clone();
+    let controller_finished = finished.clone();
+    let received_for_loop = received.clone();
+
+    let loop_future = async move {
+        let outcome = run_closable_connection_loop(
+            read_rx,
             MockSink {
                 messages: Rc::new(RefCell::new(Vec::new())),
                 fail_on: None,
             },
             Rc::new(RefCell::new(Vec::new())),
             test_timing(10),
-        ),
-    )
-    .await;
+            received_for_loop,
+        )
+        .await;
+        loop_finished.set(true);
+        outcome
+    };
+    let controller = async {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !controller_finished.get(),
+            "connection returned before the stream closed"
+        );
+        read_tx.unbounded_send(Ok(metadata_frame())).unwrap();
+        assert!(wait_for_message(&received).await);
+        let _ = read_tx.close().await;
+    };
 
-    assert_eq!(outcome, Ok(ConnectionOutcome::Stable));
+    let (outcome, _) = futures::join!(loop_future, controller);
+    assert_eq!(outcome, ConnectionOutcome::Stable);
+    assert!(finished.get());
 }
 
 #[test]
@@ -476,4 +499,54 @@ async fn run_connection_loop_with_delay(
         delay,
     )
     .await
+}
+async fn run_closable_connection_loop(
+    read: futures::channel::mpsc::UnboundedReceiver<Result<Message, WebSocketError>>,
+    sink: MockSink,
+    buffer: Rc<RefCell<Vec<String>>>,
+    timing: ConnectionTiming,
+    received: Rc<RefCell<Vec<ChannelEntry>>>,
+) -> ConnectionOutcome {
+    let (_tx, mut rx) = futures::channel::mpsc::channel(10);
+    let on_message = Callback::from(move |(_, entry): (String, ChannelEntry)| {
+        received.borrow_mut().push(entry);
+    });
+    let on_system_message = Callback::from(|_: (String, String)| {});
+    let on_connected = Callback::from(|_: (String, Uuid)| {});
+    let on_status_change = Callback::from(|_: ConnectionStatus| {});
+    let on_subscription = Callback::from(|_: String| {});
+    let on_subscription_failure = Callback::from(|_: (String, String)| {});
+
+    WebSocketService::connection_loop_with_timing(
+        sink,
+        read,
+        &mut rx,
+        buffer,
+        &on_message,
+        &on_system_message,
+        &on_connected,
+        &on_status_change,
+        Rc::new(RefCell::new(SubscriptionManager::default())),
+        Rc::new(Cell::new(false)),
+        &on_subscription,
+        &on_subscription_failure,
+        timing,
+        Rc::new(TestDelay),
+    )
+    .await
+}
+
+fn metadata_frame() -> Message {
+    let body = "{\"type\":\"metadata\",\"data\":{\"last_read_message_id\":null}}";
+    Message::Text(format!("MESSAGE\ndestination:/topic/general\n\n{body}\0"))
+}
+
+async fn wait_for_message(received: &Rc<RefCell<Vec<ChannelEntry>>>) -> bool {
+    for _ in 0..20 {
+        if !received.borrow().is_empty() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    false
 }

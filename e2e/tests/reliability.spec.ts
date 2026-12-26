@@ -95,6 +95,33 @@ test('subscribe recovers after a 40-second database outage without reload', asyn
   }
 });
 
+test('websocket stays open beyond the stability interval', async ({ page }) => {
+  test.setTimeout(45_000);
+  let socketCount = 0;
+  let closeCount = 0;
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    socketCount += 1;
+    ws.onClose(() => {
+      closeCount += 1;
+    });
+    const server = ws.connectToServer();
+    server.onMessage((message) => ws.send(message));
+  });
+
+  await register(page, randomName('socket'), 'Password123!');
+  await createChannel(page, randomName('chat'));
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
+
+  await page.waitForTimeout(25_000);
+  expect(socketCount).toBe(1);
+  expect(closeCount).toBe(0);
+
+  const text = `after_${Date.now()}`;
+  await sendMessage(page, text);
+  await expect(page.getByTestId('chat-history')).toContainText(text);
+});
+
 test('logout and login as another user clears previous state in the same tab', async ({
   page,
   browser,

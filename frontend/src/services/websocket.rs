@@ -416,8 +416,11 @@ impl WebSocketService {
         futures::pin_mut!(main_loop);
         let mut stability = delay.delay(timing.stability_ms).fuse();
         futures::select_biased! {
-            _ = stability => ConnectionOutcome::Stable,
             _ = main_loop => ConnectionOutcome::Failed,
+            _ = stability => {
+                main_loop.await;
+                ConnectionOutcome::Stable
+            },
         }
     }
 
