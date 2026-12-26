@@ -381,6 +381,14 @@ async fn test_simultaneous_registration_same_username_has_one_conflict() {
     let statuses = [first.status(), second.status()];
     assert!(statuses.contains(&StatusCode::OK), "statuses: {statuses:?}");
     assert!(statuses.contains(&StatusCode::CONFLICT), "statuses: {statuses:?}");
+    assert_eq!(
+        first.headers().contains_key("Set-Cookie"),
+        first.status() == StatusCode::OK
+    );
+    assert_eq!(
+        second.headers().contains_key("Set-Cookie"),
+        second.status() == StatusCode::OK
+    );
 
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
         .bind("simultaneous_user")
@@ -456,6 +464,53 @@ async fn test_registration_rolls_back_when_session_creation_fails() {
 }
 
 #[tokio::test]
+async fn test_registration_lookup_database_error_has_no_user_or_cookie() {
+    let db_name = "sana_test_registration_lookup_error";
+    let ctx = TestContext::new(db_name).await;
+    let config = Config::load(None);
+    let verification_url = config
+        .database_url
+        .rsplit_once('/')
+        .map(|(base, _)| format!("{base}/{db_name}"))
+        .unwrap();
+    let verification_pool = sqlx::PgPool::connect(&verification_url).await.unwrap();
+    let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
+    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
+    let app = create_router(CombinedState {
+        app: app_state.clone(),
+        cookie_key: Key::generate(),
+        config,
+    });
+    app_state.db_pool.close().await;
+
+    let payload = serde_json::json!({
+        "username": "lookup_error_user",
+        "password": "password123"
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!response.headers().contains_key("Set-Cookie"));
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
+        .bind("lookup_error_user")
+        .fetch_one(&verification_pool)
+        .await
+        .unwrap();
+    assert_eq!(user_count, 0);
+}
+
+#[tokio::test]
 async fn test_me_database_error_returns_500() {
     let ctx = TestContext::new("sana_test_me_database_error").await;
     let config = Config::load(None);
@@ -486,6 +541,67 @@ async fn test_me_database_error_returns_500() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn test_user_session_and_ws_handler_database_errors_return_500() {
+    let ctx = TestContext::new("sana_test_extractor_database_errors").await;
+    let config = Config::load(None);
+    let nats_client = async_nats::connect(&config.nats_url).await.unwrap();
+    let jetstream = async_nats::jetstream::new(nats_client.clone());
+    let key = Key::generate();
+    let app_state = AppState::new(nats_client, jetstream, ctx.pool.clone());
+    let app = create_router(CombinedState {
+        app: app_state.clone(),
+        cookie_key: key.clone(),
+        config,
+    });
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let user = db::users::create_user(&mut tx, "extractor_db_error_user", "pass")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let session_id = common::create_test_session(&ctx.pool, user.id).await;
+    let cookie_header = common::make_session_cookie(&key, session_id);
+    app_state.db_pool.close().await;
+
+    let user_session_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels")
+                .header("Cookie", &cookie_header)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_session_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut ws_request = format!("ws://{address}/ws").into_client_request().unwrap();
+    ws_request
+        .headers_mut()
+        .insert("Cookie", cookie_header.parse().unwrap());
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_tungstenite::connect_async(ws_request),
+    )
+    .await
+    .expect("websocket handshake timed out")
+    .unwrap_err();
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status().as_u16(), 500);
+        }
+        other => panic!("expected HTTP 500 from ws_handler, got {other}"),
+    }
+    server.abort();
 }
 
 #[tokio::test]

@@ -236,6 +236,27 @@ async fn test_end_session_database_error_preserves_cache() {
     assert!(state.session_cache.contains_key(&session_id));
 }
 
+#[tokio::test]
+async fn test_fresh_cached_session_validates_during_database_outage() {
+    let (ctx, state) = setup_app_state("sana_test_fresh_cache_outage").await;
+    let mut tx = ctx.pool.begin().await.unwrap();
+    let user = users::create_user(&mut tx, "fresh_cache_outage_user", "pass")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let session_id = sessions::start_session(&ctx.pool, user.id).await.unwrap();
+    assert_eq!(
+        sessions::validate(&state, session_id).await.unwrap(),
+        Some(user.id)
+    );
+    state.db_pool.close().await;
+
+    assert_eq!(
+        sessions::validate(&state, session_id).await.unwrap(),
+        Some(user.id)
+    );
+}
+
 async fn setup_app_state(db_name: &str) -> (TestContext, AppState) {
     let ctx = TestContext::new(db_name).await;
     let config = Config::new();
