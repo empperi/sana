@@ -91,7 +91,7 @@ Any retry for those paths requires separate approval.
   ordinary subscription, `RECEIPT` alone is not success; `Metadata` is required, except for the already-subscribed
   case above. Define separate behavior for `system.channels` and duplicate active subscriptions. Coordinate with
   the active correctness track's `message_id` extension without duplicating it.
-- [~] **TDD: make connection setup and reconnect failures explicit.** Add tests first in
+- [x] **TDD: make connection setup and reconnect failures explicit.** Add tests first in
   `frontend/tests/websocket_service_tests.rs` for partial setup, missing `CONNECTED`/receipt responses, read/write
   failures, and persistent-failure backoff. Extract or inject delays/timeouts so these paths can be tested without
   browser-only FFI. Update `frontend/src/services/websocket.rs` (`connection_loop`) so partial setup failures return
@@ -114,7 +114,7 @@ Any retry for those paths requires separate approval.
   Keep the typed text and attachments and show an error; because `ChatWindow::on_submit` clears the input
   unconditionally, `on_send_message` must report success or failure. Define terminal failure behavior. Migrate
   read-marker and subscription callers with the API change; Phase 4 owns read-marker retry.
-- [~] **TDD: retry failed channel subscriptions.** Add tests first in
+- [x] **TDD: retry failed channel subscriptions.** Add tests first in
   `frontend/tests/websocket_service_tests.rs` and `frontend/tests/state_tests.rs` for a failed `SUBSCRIBE` followed
   by a retry on the same socket, persistent failure, and no duplicate in-flight subscribes. Update
   `frontend/src/logic.rs` (`finalize_channel_join`) and `frontend/src/hooks/use_chat_websocket.rs` so
@@ -123,8 +123,7 @@ Any retry for those paths requires separate approval.
   in-flight subscribes, and schedule retries explicitly. `use_chat_websocket` depends only on `(channels, status)`,
   so use explicit retry state/scheduling rather than tightly looping on dependency changes. Coordinate with the error
   and connection tasks. Implement this before logout so logout can cancel pending retries.
-  Deferred edge cases: missing-response timeouts and logout cancellation remain separate tasks because
-  they require lifecycle/generation state; this step does not claim to handle them.
+  Missing-response timeouts and logout cancellation are covered by the follow-up items above.
 - [x] **TDD: reset state and cancel work on logout.** Add tests first in
   `frontend/tests/state_tests.rs` and `frontend/tests/logic_tests.rs` for logout followed by another user's login,
   including component dispatch and cancellation/generation behavior. Add the appropriate `ChatAction` in
@@ -136,13 +135,9 @@ Any retry for those paths requires separate approval.
   order; fail a subscription and retry it; log out and log in as another user in the same tab. Run the focused
   frontend tests. Automated unit and E2E coverage exists; the full manual fault-injection checklist was not run.
 
-  Final audit caveats not changed in this pass:
-  - The default response timeout is still 10 s rather than the requested 45 s subscribe-receipt allowance.
-  - Transient retry outcomes do not emit the sidebar failure callback, so the transient failure UI is not shown.
-  - The requested real-loop ERROR/RECEIPT/delayed-SUBSCRIBE/Metadata regression was not added; existing retry tests
-    call manager helpers directly.
-  - Some error paths temporarily restore SUBSCRIBE frames to `outgoing_buffer`; frames are partitioned before socket
-    writes, but this does not match the literal "never put" wording.
+  Final audit caveats:
+  - The full manual fault-injection checklist was not run.
+  - The connection, retry, buffer-restoration, and logout follow-up items are implemented and covered by focused tests.
 
   Skipped as out of scope: HTTP create/join retries, Phase 4 work, `src/logic/nats.rs`, and the active correctness
   track's server-publish failed-message/read-marker work.
@@ -181,8 +176,9 @@ Any retry for those paths requires separate approval.
 - [x] Run the required E2E suite with
   `docker compose -f docker-compose.e2e.yml --project-name sana-e2e up --wait --build`, then from `e2e/` run
   `npx playwright test --reporter=list`.
-  The two new reliability scenarios passed in Chromium and Firefox. The full run had 33 passing tests and one
-  unrelated existing Firefox PDF-download timeout at `e2e/tests/attachments.spec.ts:170`; that test was not changed.
-  The initial stack start also encountered host port 4222 already allocated; a temporary override was used and removed.
+  Full result: 34 passed (17 Chromium and 17 Firefox), including the PDF fallback/manual-download test in both
+  browsers. The stack was rebuilt with `--build`; host port 4222 was occupied, so a temporary 4224 override was used.
+  The earlier Firefox 403 was caused by stale database/NATS stream sequences; recreating the dedicated stack resolved it.
+  The `05bcba5` baseline passed with Playwright 1.58.2/Firefox 146; browser version alone did not explain the failure.
 - [ ] Confirm the active tracks' acceptance criteria remain separately satisfied and no fan-out acknowledgement or
   history/scaling implementation was duplicated here. Not independently revalidated in this final pass.
