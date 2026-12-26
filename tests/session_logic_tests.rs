@@ -140,7 +140,7 @@ async fn test_database_error_preserves_stale_cache_entry() {
     assert!(state.session_cache.contains_key(&session_id));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_validation_cannot_resurrect_logged_out_session() {
     let (ctx, state) = setup_app_state("sana_test_validation_logout_stress").await;
     let mut tx = ctx.pool.begin().await.unwrap();
@@ -149,10 +149,10 @@ async fn test_concurrent_validation_cannot_resurrect_logged_out_session() {
         .unwrap();
     tx.commit().await.unwrap();
 
-    for round in 0..20 {
+    for round in 0..1500 {
         let session_id = sessions::start_session(&ctx.pool, user.id).await.unwrap();
         let mut validations = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..4 {
             let validation_state = state.clone();
             validations.push(tokio::spawn(async move {
                 sessions::validate(&validation_state, session_id).await
@@ -188,7 +188,7 @@ async fn test_other_user_logout_does_not_invalidate_validation() {
     let user_b = users::create_user(&mut tx, "validation_user_b", "pass").await.unwrap();
     tx.commit().await.unwrap();
 
-    for round in 0..300 {
+    for round in 0..1500 {
         let session_a = sessions::start_session(&ctx.pool, user_a.id).await.unwrap();
         let session_b = sessions::start_session(&ctx.pool, user_b.id).await.unwrap();
         let mut validations = Vec::new();
