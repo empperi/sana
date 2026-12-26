@@ -37,3 +37,23 @@ fn test_parse_message_with_spaces() {
         seq: Some(100)
     }));
 }
+
+#[test]
+fn test_parse_error_with_headers() {
+    let frame = "ERROR\nmessage:Subscription failed\ndestination:/topic/general\nreceipt-id:sub-1\n\n\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "Subscription failed".to_string(),
+        destination: Some("/topic/general".to_string()),
+        receipt_id: Some("sub-1".to_string())
+    }));
+}
+
+#[test]
+fn test_parse_error_without_optional_headers() {
+    let frame = "ERROR\nmessage:Connection lost\n\n\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "Connection lost".to_string(),
+        destination: None,
+        receipt_id: None
+    }));
+}

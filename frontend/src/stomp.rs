@@ -5,7 +5,11 @@ pub enum StompFrame {
     Connected { username: String, user_id: Uuid },
     Message { destination: String, body: String, seq: Option<u64> },
     Receipt { receipt_id: String },
-    Error(String),
+    Error {
+        message: String,
+        destination: Option<String>,
+        receipt_id: Option<String>,
+    },
 }
 
 pub fn parse_frame(text: &str) -> Option<StompFrame> {
@@ -34,6 +38,25 @@ pub fn parse_frame(text: &str) -> Option<StompFrame> {
         if !receipt_id.is_empty() {
             return Some(StompFrame::Receipt { receipt_id });
         }
+    } else if text.starts_with("ERROR") {
+        let mut message = String::new();
+        let mut destination = None;
+        let mut receipt_id = None;
+        let headers = text.split("\n\n").next().unwrap_or_default();
+        for line in headers.lines() {
+            if let Some(value) = line.strip_prefix("message:") {
+                message = value.trim().to_string();
+            } else if let Some(value) = line.strip_prefix("destination:") {
+                destination = Some(value.trim().to_string());
+            } else if let Some(value) = line.strip_prefix("receipt-id:") {
+                receipt_id = Some(value.trim().to_string());
+            }
+        }
+        return Some(StompFrame::Error {
+            message,
+            destination,
+            receipt_id,
+        });
     } else if text.starts_with("MESSAGE") {
         let mut destination = String::new();
         let mut seq = None;

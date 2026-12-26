@@ -360,8 +360,8 @@ fn handle_incoming_frame(
             }
         }
         StompFrame::Receipt { .. } => {}
-        StompFrame::Error(e) => {
-            web_sys::console::error_1(&format!("STOMP Error: {}", e).into());
+        StompFrame::Error { message, .. } => {
+            web_sys::console::error_1(&format!("STOMP Error: {}", message).into());
         }
     }
 }
