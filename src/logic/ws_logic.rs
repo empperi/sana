@@ -243,10 +243,11 @@ pub fn format_stomp_error(message: &str, receipt_id: Option<&str>) -> String {
     format!("ERROR\n{}message:{}\n\n{}\0", receipt_header, message, message)
 }
 
-pub fn format_subscribe_error(message: &str, destination: &str) -> String {
+pub fn format_subscribe_error(message: &str, destination: &str, permanent: bool) -> String {
+    let permanent_header = if permanent { "permanent:true\n" } else { "" };
     format!(
-        "ERROR\ndestination:{}\nmessage:{}\n\n{}\0",
-        destination, message, message
+        "ERROR\ndestination:{}\n{}message:{}\n\n{}\0",
+        destination, permanent_header, message, message
     )
 }
 

@@ -45,6 +45,7 @@ type SysMsgCallback = Callback<(String, String)>;
 type ConnectedCallback = Callback<(String, Uuid)>;
 type StatusCallback = Callback<ConnectionStatus>;
 type SubscriptionCallback = Callback<String>;
+type SubscriptionFailureCallback = Callback<(String, String)>;
 
 #[derive(Clone)]
 struct SubscriptionHandler {
@@ -52,6 +53,7 @@ struct SubscriptionHandler {
     retry_tx: futures::channel::mpsc::Sender<RetrySchedule>,
     retry_active: Rc<Cell<bool>>,
     on_success: SubscriptionCallback,
+    on_failure: SubscriptionFailureCallback,
 }
 
 impl WebSocketService {
@@ -61,6 +63,7 @@ impl WebSocketService {
         on_connected: ConnectedCallback,
         on_status_change: StatusCallback,
         on_subscription: SubscriptionCallback,
+        on_subscription_failure: SubscriptionFailureCallback,
     ) -> Self {
         let (tx, mut rx) = futures::channel::mpsc::channel::<String>(100);
         let (stop_tx, mut stop_rx) = futures::channel::mpsc::channel::<()>(1);
@@ -113,7 +116,8 @@ impl WebSocketService {
                         res = Self::connection_loop(
                             write, read, &mut rx, outgoing_buffer_clone.clone(),
                             &on_message, &on_system_message, &on_connected, &on_status_change,
-                            subscription_manager_clone.clone(), retry_active_clone.clone(), &on_subscription
+                            subscription_manager_clone.clone(), retry_active_clone.clone(), &on_subscription,
+                            &on_subscription_failure
                         ).fuse() => {
                             connection_result = res;
                         },
@@ -188,6 +192,7 @@ impl WebSocketService {
         subscription_manager: Rc<RefCell<SubscriptionManager>>,
         retry_active: Rc<Cell<bool>>,
         on_subscription: &SubscriptionCallback,
+        on_subscription_failure: &SubscriptionFailureCallback,
     ) -> bool where 
         W: Sink<Message, Error = WebSocketError> + Unpin,
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
@@ -199,6 +204,7 @@ impl WebSocketService {
             retry_tx,
             retry_active: retry_active.clone(),
             on_success: on_subscription.clone(),
+            on_failure: on_subscription_failure.clone(),
         };
         if write.send(Message::Text(stomp::create_connect_frame())).await.is_err() { return false; }
 
@@ -482,8 +488,17 @@ impl SubscriptionHandler {
         }
     }
 
-    fn error(&self, destination: Option<&str>, receipt_id: Option<&str>, message: String) {
-        let (next, _) = self.manager.borrow().error(destination, receipt_id, message);
+    fn error(
+        &self,
+        destination: Option<&str>,
+        receipt_id: Option<&str>,
+        message: String,
+        permanent: bool,
+    ) {
+        let (next, _) = self
+            .manager
+            .borrow()
+            .error(destination, receipt_id, message, permanent);
         *self.manager.borrow_mut() = next;
     }
 
@@ -507,6 +522,7 @@ impl SubscriptionHandler {
                 web_sys::console::error_1(
                     &format!("Subscription failed for {channel}: {message}").into(),
                 );
+                self.on_failure.emit((channel, message));
             }
             SubscriptionOutcome::Ignored => {}
         }
@@ -578,11 +594,17 @@ fn handle_incoming_frame(
             }
         }
         StompFrame::Receipt { receipt_id } => subscriptions.receipt(&receipt_id),
-        StompFrame::Error { message, destination, receipt_id } => {
+        StompFrame::Error {
+            message,
+            destination,
+            receipt_id,
+            permanent,
+        } => {
             subscriptions.error(
                 destination.as_deref(),
                 receipt_id.as_deref(),
                 message.clone(),
+                permanent,
             );
             web_sys::console::error_1(&format!("STOMP Error: {}", message).into());
         }

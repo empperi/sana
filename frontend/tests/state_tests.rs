@@ -138,6 +138,26 @@ fn test_open_image_lightbox_replaces_existing() {
 }
 
 #[test]
+fn test_subscription_failure_state_and_success_cleanup() {
+    let state = Rc::new(ChatState::new());
+    let state = reducer(
+        state,
+        ChatAction::SubscriptionFailed {
+            channel: "general".to_string(),
+            message: "not a member".to_string(),
+        },
+    );
+    assert_eq!(
+        state.failed_subscriptions.get("general"),
+        Some(&"not a member".to_string())
+    );
+
+    let state = reducer(state, ChatAction::AddSubscribedChannel("general".to_string()));
+    assert!(!state.failed_subscriptions.contains_key("general"));
+    assert!(state.subscribed_channels.contains("general"));
+}
+
+#[test]
 fn test_close_image_lightbox_is_noop_when_already_closed() {
     let state = Rc::new(ChatState::new());
     let action = ChatAction::CloseImageLightbox;

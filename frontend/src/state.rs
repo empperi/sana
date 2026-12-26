@@ -46,10 +46,16 @@ impl Reducible for ChatState {
                 new_state.add_pending_message(channel, msg);
             }
             ChatAction::AddSubscribedChannel(channel) => {
+                new_state.failed_subscriptions.remove(&channel);
                 new_state.subscribed_channels.insert(channel);
+            }
+            ChatAction::SubscriptionFailed { channel, message } => {
+                new_state.subscribed_channels.remove(&channel);
+                new_state.failed_subscriptions.insert(channel, message);
             }
             ChatAction::ClearSubscriptions => {
                 new_state.subscribed_channels.clear();
+                new_state.failed_subscriptions.clear();
             }
             ChatAction::AddPendingAttachment(attachment) => {
                 new_state.add_pending_attachment(attachment);

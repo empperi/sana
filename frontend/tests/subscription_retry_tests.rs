@@ -60,7 +60,7 @@ async fn test_duplicate_in_flight_subscribe_is_not_written() {
 fn apply_error(manager: &Rc<RefCell<SubscriptionManager>>, destination: &str) {
     let (next, recorded) = manager
         .borrow()
-        .error(Some(destination), None, "failed".to_string());
+        .error(Some(destination), None, "failed".to_string(), false);
     assert!(recorded);
     *manager.borrow_mut() = next;
 }

@@ -1,5 +1,5 @@
 use frontend::subscription::{
-    SubscriptionManager, SubscriptionOutcome, SubscriptionRequest, MAX_SUBSCRIPTION_RETRIES,
+    SubscriptionManager, SubscriptionOutcome, SubscriptionRequest, MAX_RETRY_DELAY_MS,
 };
 
 #[test]
@@ -22,7 +22,8 @@ fn test_error_waits_for_receipt_then_schedules_retry() {
     let (manager, accepted) = manager.start(request("general", "r1"));
     assert!(accepted);
 
-    let (manager, recorded) = manager.error(Some("/topic/general"), None, "failed".to_string());
+    let (manager, recorded) =
+        manager.error(Some("/topic/general"), None, "failed".to_string(), false);
     assert!(recorded);
     let (manager, outcome) = manager.receipt("r1");
     let SubscriptionOutcome::Retry(schedule) = outcome else {
@@ -74,14 +75,20 @@ fn test_duplicate_in_flight_subscribe_is_rejected() {
 }
 
 #[test]
-fn test_persistent_failure_is_bounded() {
+fn test_transient_failure_retries_beyond_previous_limit_and_caps_delay() {
     let mut manager = SubscriptionManager::default();
     let (next, accepted) = manager.start(request("general", "r0"));
     assert!(accepted);
     manager = next;
 
-    for attempt in 1..=MAX_SUBSCRIPTION_RETRIES {
-        let (next, _) = manager.error(Some("/topic/general"), None, "failed".to_string());
+    for attempt in 1..=7 {
+        let (next, recorded) = manager.error(
+            Some("/topic/general"),
+            None,
+            "failed".to_string(),
+            false,
+        );
+        assert!(recorded);
         manager = next;
         let (next, outcome) = manager.receipt(&format!("r{}", attempt - 1));
         manager = next;
@@ -89,6 +96,9 @@ fn test_persistent_failure_is_bounded() {
             panic!("expected retry at attempt {attempt}");
         };
         assert_eq!(schedule.attempt, attempt);
+        if attempt >= 6 {
+            assert_eq!(schedule.delay_ms, MAX_RETRY_DELAY_MS);
+        }
 
         let (next, accepted) = manager.begin_retry(
             "general",
@@ -98,18 +108,65 @@ fn test_persistent_failure_is_bounded() {
         assert!(accepted);
         manager = next;
     }
+}
 
-    let (next, _) = manager.error(Some("/topic/general"), None, "failed".to_string());
-    manager = next;
-    let (_, outcome) = manager.receipt(&format!("r{MAX_SUBSCRIPTION_RETRIES}"));
-    assert!(matches!(outcome, SubscriptionOutcome::Failed { .. }));
+#[test]
+fn test_permanent_error_fails_without_scheduling_retry() {
+    let manager = SubscriptionManager::default();
+    let (manager, accepted) = manager.start(request("general", "r1"));
+    assert!(accepted);
+
+    let (manager, recorded) = manager.error(
+        Some("/topic/general"),
+        None,
+        "User is not a member of the channel".to_string(),
+        true,
+    );
+    assert!(recorded);
+    let (manager, outcome) = manager.receipt("r1");
+    assert!(matches!(
+        outcome,
+        SubscriptionOutcome::Failed { ref channel, .. } if channel == "general"
+    ));
+    assert!(!manager.is_subscribed("general"));
+    let (_, accepted) = manager.begin_retry("general", 1, request("general", "r2"));
+    assert!(!accepted);
+}
+
+#[test]
+fn test_start_rejects_already_subscribed_channel() {
+    let manager = SubscriptionManager::default();
+    let (manager, accepted) = manager.start(request("general", "r1"));
+    assert!(accepted);
+    let (manager, outcome) = manager.receipt("r1");
+    assert_eq!(outcome, SubscriptionOutcome::Succeeded("general".to_string()));
+
+    let (_, accepted) = manager.start(request("general", "r2"));
+    assert!(!accepted);
+}
+
+#[test]
+fn test_metadata_success_clears_retry_attempts() {
+    let manager = SubscriptionManager::default();
+    let (manager, _) = manager.start(request("general", "r1"));
+    let (manager, _) = manager.error(Some("/topic/general"), None, "failed".to_string(), false);
+    let (manager, outcome) = manager.receipt("r1");
+    assert!(matches!(outcome, SubscriptionOutcome::Retry(_)));
+    assert_eq!(manager.retry_attempt("general"), Some(1));
+
+    let (manager, accepted) = manager.begin_retry("general", 1, request("general", "r2"));
+    assert!(accepted);
+    let (manager, succeeded) = manager.metadata("general");
+    assert_eq!(succeeded, Some("general".to_string()));
+    assert_eq!(manager.retry_attempt("general"), None);
 }
 
 #[test]
 fn test_clear_cancels_scheduled_retry() {
     let manager = SubscriptionManager::default();
     let (manager, _) = manager.start(request("general", "r1"));
-    let (manager, _) = manager.error(Some("/topic/general"), None, "failed".to_string());
+    let (manager, _) =
+        manager.error(Some("/topic/general"), None, "failed".to_string(), false);
     let (manager, outcome) = manager.receipt("r1");
     assert!(matches!(outcome, SubscriptionOutcome::Retry(_)));
 

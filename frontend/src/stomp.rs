@@ -9,6 +9,7 @@ pub enum StompFrame {
         message: String,
         destination: Option<String>,
         receipt_id: Option<String>,
+        permanent: bool,
     },
 }
 
@@ -42,6 +43,7 @@ pub fn parse_frame(text: &str) -> Option<StompFrame> {
         let mut message = String::new();
         let mut destination = None;
         let mut receipt_id = None;
+        let mut permanent = false;
         let headers = text.split("\n\n").next().unwrap_or_default();
         for line in headers.lines() {
             if let Some(value) = line.strip_prefix("message:") {
@@ -50,12 +52,15 @@ pub fn parse_frame(text: &str) -> Option<StompFrame> {
                 destination = Some(value.trim().to_string());
             } else if let Some(value) = line.strip_prefix("receipt-id:") {
                 receipt_id = Some(value.trim().to_string());
+            } else if let Some(value) = line.strip_prefix("permanent:") {
+                permanent = value.trim() == "true";
             }
         }
         return Some(StompFrame::Error {
             message,
             destination,
             receipt_id,
+            permanent,
         });
     } else if text.starts_with("MESSAGE") {
         let mut destination = String::new();

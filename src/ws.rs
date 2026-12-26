@@ -83,7 +83,12 @@ async fn ensure_channel_verified(
                     crate::logic::authz::AuthzError::DbError(_) => "Subscription failed".to_string(),
                     _ => e.to_string(),
                 };
-                ws_logic::format_subscribe_error(&client_message, destination)
+                let permanent = matches!(
+                    &e,
+                    crate::logic::authz::AuthzError::NotAMember
+                        | crate::logic::authz::AuthzError::ChannelNotFound
+                );
+                ws_logic::format_subscribe_error(&client_message, destination, permanent)
             } else {
                 ws_logic::format_stomp_error(&e.to_string(), None)
             };
@@ -161,9 +166,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid, userna
                                                 channel_name,
                                                 e
                                             );
+                                            let permanent = matches!(
+                                                &e,
+                                                crate::logic::ws_logic::WsError::ChannelNotFound(_)
+                                            );
                                             let error_msg = ws_logic::format_subscribe_error(
                                                 "Subscription failed",
                                                 &destination,
+                                                permanent,
                                             );
                                             let _ = tx_internal.send(error_msg).await;
                                         }

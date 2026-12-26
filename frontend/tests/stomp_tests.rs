@@ -44,7 +44,8 @@ fn test_parse_error_with_headers() {
     assert_eq!(parse_frame(frame), Some(StompFrame::Error {
         message: "Subscription failed".to_string(),
         destination: Some("/topic/general".to_string()),
-        receipt_id: Some("sub-1".to_string())
+        receipt_id: Some("sub-1".to_string()),
+        permanent: false
     }));
 }
 
@@ -54,6 +55,18 @@ fn test_parse_error_without_optional_headers() {
     assert_eq!(parse_frame(frame), Some(StompFrame::Error {
         message: "Connection lost".to_string(),
         destination: None,
-        receipt_id: None
+        receipt_id: None,
+        permanent: false
+    }));
+}
+
+#[test]
+fn test_parse_permanent_error() {
+    let frame = "ERROR\nmessage:User is not a member\ndestination:/topic/general\npermanent:true\n\n\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "User is not a member".to_string(),
+        destination: Some("/topic/general".to_string()),
+        receipt_id: None,
+        permanent: true
     }));
 }

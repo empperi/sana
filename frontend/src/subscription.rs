@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-pub const MAX_SUBSCRIPTION_RETRIES: u32 = 5;
 pub const RETRY_BASE_DELAY_MS: u32 = 1000;
 pub const MAX_RETRY_DELAY_MS: u32 = 30_000;
 
@@ -35,6 +34,7 @@ enum SubscriptionState {
     Failed {
         request: SubscriptionRequest,
         message: String,
+        permanent: bool,
     },
     MetadataReceived(SubscriptionRequest),
 }
@@ -50,7 +50,10 @@ pub struct SubscriptionManager {
 
 impl SubscriptionManager {
     pub fn start(&self, request: SubscriptionRequest) -> (Self, bool) {
-        if self.states.contains_key(&request.channel) || self.scheduled.contains(&request.channel) {
+        if self.states.contains_key(&request.channel)
+            || self.scheduled.contains(&request.channel)
+            || self.subscribed.contains(&request.channel)
+        {
             return (self.clone(), false);
         }
         let mut next = self.clone();
@@ -64,6 +67,8 @@ impl SubscriptionManager {
             return (self.clone(), None);
         };
         let mut next = self.clone();
+        next.attempts.remove(channel);
+        next.scheduled.remove(channel);
         next.states.insert(
             channel.to_string(),
             SubscriptionState::MetadataReceived(request),
@@ -77,6 +82,7 @@ impl SubscriptionManager {
         destination: Option<&str>,
         receipt_id: Option<&str>,
         message: String,
+        permanent: bool,
     ) -> (Self, bool) {
         let Some(channel) = self.error_channel(destination, receipt_id) else {
             return (self.clone(), false);
@@ -87,7 +93,11 @@ impl SubscriptionManager {
         let mut next = self.clone();
         next.states.insert(
             channel,
-            SubscriptionState::Failed { request, message },
+            SubscriptionState::Failed {
+                request,
+                message,
+                permanent,
+            },
         );
         (next, true)
     }
@@ -104,17 +114,35 @@ impl SubscriptionManager {
         match state {
             SubscriptionState::InFlight(_) => {
                 next.states.remove(&channel);
+                next.attempts.remove(&channel);
+                next.scheduled.remove(&channel);
                 next.subscribed.insert(channel.clone());
                 (next, SubscriptionOutcome::Succeeded(channel))
             }
             SubscriptionState::MetadataReceived(_) => {
                 next.states.remove(&channel);
+                next.attempts.remove(&channel);
+                next.scheduled.remove(&channel);
                 (next, SubscriptionOutcome::Ignored)
             }
-            SubscriptionState::Failed { request, message } => {
+            SubscriptionState::Failed {
+                request,
+                message,
+                permanent,
+            } => {
                 next.states.remove(&channel);
-                let outcome = next.fail(channel, request, message);
-                (next, outcome)
+                if permanent {
+                    next.attempts.remove(&channel);
+                    next.scheduled.remove(&channel);
+                    next.subscribed.remove(&channel);
+                    (
+                        next,
+                        SubscriptionOutcome::Failed { channel, message },
+                    )
+                } else {
+                    let outcome = next.fail(channel, request);
+                    (next, outcome)
+                }
             }
         }
     }
@@ -128,6 +156,7 @@ impl SubscriptionManager {
         if request.channel != channel
             || self.states.contains_key(channel)
             || !self.scheduled.contains(channel)
+            || self.subscribed.contains(channel)
             || self.attempts.get(channel) != Some(&attempt)
         {
             return (self.clone(), false);
@@ -144,6 +173,10 @@ impl SubscriptionManager {
 
     pub fn is_subscribed(&self, channel: &str) -> bool {
         self.subscribed.contains(channel)
+    }
+
+    pub fn retry_attempt(&self, channel: &str) -> Option<u32> {
+        self.attempts.get(channel).copied()
     }
 
     fn insert_request(&mut self, request: SubscriptionRequest) {
@@ -171,14 +204,10 @@ impl SubscriptionManager {
         &mut self,
         channel: String,
         request: SubscriptionRequest,
-        message: String,
     ) -> SubscriptionOutcome {
         self.subscribed.remove(&channel);
-        let attempt = self.attempts.get(&channel).copied().unwrap_or(0) + 1;
+        let attempt = self.attempts.get(&channel).copied().unwrap_or(0).saturating_add(1);
         self.attempts.insert(channel.clone(), attempt);
-        if attempt > MAX_SUBSCRIPTION_RETRIES {
-            return SubscriptionOutcome::Failed { channel, message };
-        }
         self.scheduled.insert(channel);
         SubscriptionOutcome::Retry(RetrySchedule {
             request,

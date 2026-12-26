@@ -27,12 +27,14 @@ pub fn use_chat_websocket(
                 let on_status_change = create_on_status_change_callback(dispatch.clone(), ws_service_ref.clone());
 
                 let on_subscription = create_on_subscription_callback(dispatch.clone());
+                let on_subscription_failure = create_on_subscription_failure_callback(dispatch.clone());
                 let service = Rc::new(WebSocketService::connect(
                     on_message, 
                     on_system_message, 
                     on_connected, 
                     on_status_change,
-                    on_subscription
+                    on_subscription,
+                    on_subscription_failure
                 ));
                 *ws_service_ref.borrow_mut() = Some(service);
             }
@@ -78,6 +80,14 @@ pub fn use_chat_websocket(
 fn create_on_subscription_callback(dispatch: Callback<ChatAction>) -> Callback<String> {
     Callback::from(move |channel| {
         dispatch.emit(ChatAction::AddSubscribedChannel(channel));
+    })
+}
+
+fn create_on_subscription_failure_callback(
+    dispatch: Callback<ChatAction>,
+) -> Callback<(String, String)> {
+    Callback::from(move |(channel, message)| {
+        dispatch.emit(ChatAction::SubscriptionFailed { channel, message });
     })
 }
 

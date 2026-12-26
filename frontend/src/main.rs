@@ -296,6 +296,7 @@ fn render_app(
                 channels={chat_state.channels.clone()} 
                 current_channel={chat_state.current_channel.clone()}
                 unread_channels={chat_state.unread_channels.clone()}
+                failed_subscriptions={chat_state.failed_subscriptions.clone()}
                 connection_status={chat_state.connection_status}
                 on_switch_channel={on_switch_channel}
                 on_open_join_modal={on_open_join_modal}

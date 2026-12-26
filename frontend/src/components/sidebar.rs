@@ -1,5 +1,5 @@
 use yew::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use crate::services::websocket::ConnectionStatus;
 
 #[derive(Properties, PartialEq)]
@@ -7,6 +7,7 @@ pub struct SidebarProps {
     pub channels: Vec<String>,
     pub current_channel: String,
     pub unread_channels: HashSet<String>,
+    pub failed_subscriptions: HashMap<String, String>,
     pub connection_status: ConnectionStatus,
     pub on_switch_channel: Callback<String>,
     pub on_open_join_modal: Callback<bool>, // true if create mode
@@ -64,6 +65,7 @@ pub fn sidebar(props: &SidebarProps) -> Html {
                         let channel_name = channel.clone();
                         let is_active = props.current_channel == channel_name;
                         let has_unread = props.unread_channels.contains(&channel_name) && !is_active;
+                        let subscription_error = props.failed_subscriptions.get(&channel_name).cloned();
 
                         let li_classes = classes!(
                             if is_active { Some("active") } else { None },
@@ -82,6 +84,11 @@ pub fn sidebar(props: &SidebarProps) -> Html {
                         html! {
                             <li key={channel_name.clone()} class={li_classes} {onclick}>
                                 { format!("# {}", channel_name) }
+                                if let Some(message) = subscription_error {
+                                    <span class="subscription-error" data-testid="subscription-error" title={message}>
+                                        { "Subscription failed" }
+                                    </span>
+                                }
                             </li>
                         }
                     }) }
