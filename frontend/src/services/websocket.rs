@@ -5,6 +5,8 @@ use yew::prelude::*;
 use crate::types::ChannelEntry;
 use std::rc::Rc;
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
 use gloo_timers::future::TimeoutFuture;
 use uuid::Uuid;
 use crate::stomp::{self, StompFrame};
@@ -18,6 +20,50 @@ pub enum ConnectionStatus {
     Connected,
     Disconnected,
     Reconnecting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionOutcome {
+    Stable,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionTiming {
+    pub response_timeout_ms: u64,
+    pub flush_delay_ms: u64,
+    pub stability_ms: u64,
+}
+
+impl Default for ConnectionTiming {
+    fn default() -> Self {
+        Self {
+            response_timeout_ms: 10_000,
+            flush_delay_ms: 500,
+            stability_ms: 10_000,
+        }
+    }
+}
+
+pub type ConnectionDelayFuture = Pin<Box<dyn Future<Output = ()>>>;
+
+pub trait ConnectionDelay {
+    fn delay(&self, milliseconds: u64) -> ConnectionDelayFuture;
+}
+
+struct BrowserConnectionDelay;
+
+impl ConnectionDelay for BrowserConnectionDelay {
+    fn delay(&self, milliseconds: u64) -> ConnectionDelayFuture {
+        let milliseconds = u32::try_from(milliseconds).unwrap_or(u32::MAX);
+        Box::pin(async move {
+            TimeoutFuture::new(milliseconds).await;
+        })
+    }
+}
+
+pub fn reconnection_backoff_ms(attempt: u32) -> u32 {
+    (2u32.pow(attempt.min(5)) * 1000).min(30_000)
 }
 
 pub trait StompClient {
@@ -112,18 +158,18 @@ impl WebSocketService {
                 retry_active_clone.set(false);
                 reset_subscription_manager(&subscription_manager_clone);
                 on_status_change.emit(ConnectionStatus::Reconnecting);
-                let mut connection_result = false;
+                let mut connection_result = ConnectionOutcome::Failed;
                 let mut connection_stopped = false;
 
                 if let Ok(ws) = WebSocket::open(&ws_url) {
                     let (write, read) = ws.split();
                     
                     futures::select! {
-                        res = Self::connection_loop(
+                        res = Self::connection_loop_with_timing(
                             write, read, &mut rx, outgoing_buffer_clone.clone(),
                             &on_message, &on_system_message, &on_connected, &on_status_change,
                             subscription_manager_clone.clone(), retry_active_clone.clone(), &on_subscription,
-                            &on_subscription_failure
+                            &on_subscription_failure, ConnectionTiming::default(), &BrowserConnectionDelay
                         ).fuse() => {
                             connection_result = res;
                         },
@@ -137,12 +183,12 @@ impl WebSocketService {
                 reset_subscription_manager(&subscription_manager_clone);
                 if connection_stopped { break; }
 
-                if connection_result {
+                if connection_result == ConnectionOutcome::Stable {
                     attempts = 0;
                 } else {
                     on_status_change.emit(ConnectionStatus::Disconnected);
                     attempts += 1;
-                    let backoff_ms = (2u32.pow(attempts.min(4)) * 1000).min(30000); // 2s, 4s, 8s, 16s, 30s, 30s...
+                    let backoff_ms = reconnection_backoff_ms(attempts);
                     
                     web_sys::console::debug_1(&format!("WebSocket: Reconnection attempt {} failed. Retrying in {}ms...", attempts, backoff_ms).into());
 
@@ -187,6 +233,44 @@ impl WebSocketService {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn connection_loop<W, R>(
+        write: W,
+        read: R,
+        rx: &mut futures::channel::mpsc::Receiver<String>,
+        outgoing_buffer: Rc<RefCell<Vec<String>>>,
+        on_message: &MsgCallback,
+        on_system_message: &SysMsgCallback,
+        on_connected: &ConnectedCallback,
+        on_status_change: &StatusCallback,
+        subscription_manager: Rc<RefCell<SubscriptionManager>>,
+        retry_active: Rc<Cell<bool>>,
+        on_subscription: &SubscriptionCallback,
+        on_subscription_failure: &SubscriptionFailureCallback,
+    ) -> bool where
+        W: Sink<Message, Error = WebSocketError> + Unpin,
+        R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
+    {
+        Self::connection_loop_with_timing(
+            write,
+            read,
+            rx,
+            outgoing_buffer,
+            on_message,
+            on_system_message,
+            on_connected,
+            on_status_change,
+            subscription_manager,
+            retry_active,
+            on_subscription,
+            on_subscription_failure,
+            ConnectionTiming::default(),
+            &BrowserConnectionDelay,
+        )
+        .await
+        == ConnectionOutcome::Stable
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connection_loop_with_timing<W, R>(
         mut write: W,
         read: R,
         rx: &mut futures::channel::mpsc::Receiver<String>,
@@ -199,7 +283,9 @@ impl WebSocketService {
         retry_active: Rc<Cell<bool>>,
         on_subscription: &SubscriptionCallback,
         on_subscription_failure: &SubscriptionFailureCallback,
-    ) -> bool where 
+        timing: ConnectionTiming,
+        delay: &dyn ConnectionDelay,
+    ) -> ConnectionOutcome where
         W: Sink<Message, Error = WebSocketError> + Unpin,
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
     {
@@ -212,33 +298,81 @@ impl WebSocketService {
             on_success: on_subscription.clone(),
             on_failure: on_subscription_failure.clone(),
         };
-        if write.send(Message::Text(stomp::create_connect_frame())).await.is_err() { return false; }
+        if write.send(Message::Text(stomp::create_connect_frame())).await.is_err() {
+            return ConnectionOutcome::Failed;
+        }
 
         if let Some((username, user_id)) = Self::wait_for_stomp_connected(
-            &mut read, on_message, on_system_message, on_connected, on_status_change, &subscriptions
-        ).await {
+            &mut read,
+            on_message,
+            on_system_message,
+            on_connected,
+            on_status_change,
+            &subscriptions,
+            delay,
+            timing.response_timeout_ms,
+        )
+        .await
+        {
             retry_active.set(true);
             on_status_change.emit(ConnectionStatus::Connected);
             on_connected.emit((username, user_id));
         } else {
-            return false;
+            return ConnectionOutcome::Failed;
         }
 
         if Self::sync_subscriptions(
-            &mut write, &mut read, rx, outgoing_buffer.clone(), on_message, on_system_message,
-            on_connected, on_status_change, &subscriptions
-        ).await.is_err() { return true; }
-        
-        TimeoutFuture::new(500).await;
-        if Self::flush_outgoing_buffer(&mut write, outgoing_buffer.clone()).await.is_err() { return true; }
+            &mut write,
+            &mut read,
+            rx,
+            outgoing_buffer.clone(),
+            on_message,
+            on_system_message,
+            on_connected,
+            on_status_change,
+            &subscriptions,
+            delay,
+            timing.response_timeout_ms,
+        )
+        .await
+        .is_err()
+        {
+            return ConnectionOutcome::Failed;
+        }
 
-        Self::main_message_loop(
-            write, read, rx, outgoing_buffer, on_message, on_system_message, on_connected,
-            on_status_change, &subscriptions, &mut retry_rx
-        ).await;
-        true
+        delay.delay(timing.flush_delay_ms).await;
+        if Self::flush_outgoing_buffer(&mut write, outgoing_buffer.clone())
+            .await
+            .is_err()
+        {
+            return ConnectionOutcome::Failed;
+        }
+
+        let main_loop = Self::main_message_loop(
+            write,
+            read,
+            rx,
+            outgoing_buffer,
+            on_message,
+            on_system_message,
+            on_connected,
+            on_status_change,
+            &subscriptions,
+            &mut retry_rx,
+        )
+        .fuse();
+        futures::pin_mut!(main_loop);
+        let mut stability = delay.delay(timing.stability_ms).fuse();
+        futures::select_biased! {
+            _ = stability => {
+                main_loop.await;
+                ConnectionOutcome::Stable
+            },
+            _ = main_loop => ConnectionOutcome::Failed,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_stomp_connected<R>(
         read: &mut futures::stream::Fuse<R>,
         on_message: &MsgCallback,
@@ -246,20 +380,43 @@ impl WebSocketService {
         on_connected: &ConnectedCallback,
         on_status_change: &StatusCallback,
         subscriptions: &SubscriptionHandler,
-    ) -> Option<(String, Uuid)> 
-    where R: Stream<Item = Result<Message, WebSocketError>> + Unpin 
+        delay: &dyn ConnectionDelay,
+        response_timeout_ms: u64,
+    ) -> Option<(String, Uuid)> where
+        R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
     {
-        while let Some(Ok(Message::Text(text))) = read.next().await {
+        let mut timeout = delay.delay(response_timeout_ms).fuse();
+        while let Some(Ok(Message::Text(text))) =
+            Self::next_with_timeout(read, &mut timeout).await
+        {
             if let Some(frame) = stomp::parse_frame(&text) {
                 if let StompFrame::Connected { username, user_id } = frame {
                     return Some((username, user_id));
                 }
                 handle_incoming_frame(
-                    frame, on_message, on_system_message, on_connected, on_status_change, subscriptions
+                    frame,
+                    on_message,
+                    on_system_message,
+                    on_connected,
+                    on_status_change,
+                    subscriptions,
                 );
             }
         }
         None
+    }
+
+    async fn next_with_timeout<R>(
+        read: &mut futures::stream::Fuse<R>,
+        mut timeout: &mut futures::future::Fuse<ConnectionDelayFuture>,
+    ) -> Option<Result<Message, WebSocketError>> where
+        R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
+    {
+        let mut next = read.next().fuse();
+        futures::select_biased! {
+            _ = timeout => None,
+            message = next => message,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -273,8 +430,9 @@ impl WebSocketService {
         on_connected: &ConnectedCallback,
         on_status_change: &StatusCallback,
         subscriptions: &SubscriptionHandler,
-    ) -> Result<(), ()>
-    where 
+        delay: &dyn ConnectionDelay,
+        response_timeout_ms: u64,
+    ) -> Result<(), ()> where
         W: Sink<Message, Error = WebSocketError> + Unpin,
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
     {
@@ -292,21 +450,32 @@ impl WebSocketService {
         for msg in queued_subscriptions {
             match Self::send_subscription(write, &subscriptions.manager, msg).await {
                 Ok(receipt_id) => {
-                    if let Some(rid) = receipt_id { pending.insert(rid); }
+                    if let Some(rid) = receipt_id {
+                        pending.insert(rid);
+                    }
                 }
                 Err(()) => return Err(()),
             }
         }
 
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut timeout = delay.delay(response_timeout_ms).fuse();
         while !pending.is_empty() {
-            match read.next().await {
+            match Self::next_with_timeout(read, &mut timeout).await {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(frame) = stomp::parse_frame(&text) {
                         if let StompFrame::Receipt { receipt_id } = &frame {
                             pending.remove(receipt_id);
                         }
                         handle_incoming_frame(
-                            frame, on_message, on_system_message, on_connected, on_status_change, subscriptions
+                            frame,
+                            on_message,
+                            on_system_message,
+                            on_connected,
+                            on_status_change,
+                            subscriptions,
                         );
                     }
                 }

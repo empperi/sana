@@ -1,9 +1,15 @@
 use frontend::services::websocket::*;
 use std::rc::Rc;
 use std::cell::RefCell;
-use futures::{sink::Sink, task::{Context, Poll}};
+use futures::{sink::Sink, task::{Context, Poll}, Stream};
 use gloo_net::websocket::{Message, WebSocketError};
 use std::pin::Pin;
+use std::collections::VecDeque;
+use std::cell::Cell;
+use frontend::subscription::SubscriptionManager;
+use frontend::types::ChannelEntry;
+use uuid::Uuid;
+use yew::prelude::Callback;
 
 #[test]
 fn test_split_outgoing_frames_separates_subscriptions_from_raw_frames() {
@@ -17,6 +23,7 @@ fn test_split_outgoing_frames_separates_subscriptions_from_raw_frames() {
 
 struct MockSink {
     pub messages: Rc<RefCell<Vec<String>>>,
+    pub fail_on: Option<usize>,
 }
 
 impl Sink<Message> for MockSink {
@@ -27,6 +34,10 @@ impl Sink<Message> for MockSink {
     }
 
     fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        let message_count = self.messages.borrow().len() + 1;
+        if self.fail_on == Some(message_count) {
+            return Err(WebSocketError::ConnectionError);
+        }
         if let Message::Text(text) = item {
             self.messages.borrow_mut().push(text);
         }
@@ -45,7 +56,10 @@ impl Sink<Message> for MockSink {
 #[tokio::test]
 async fn test_flush_outgoing_buffer() {
     let messages = Rc::new(RefCell::new(Vec::new()));
-    let mut sink = MockSink { messages: messages.clone() };
+    let mut sink = MockSink {
+        messages: messages.clone(),
+        fail_on: None,
+    };
     let buffer = Rc::new(RefCell::new(vec!["msg1".to_string(), "msg2".to_string()]));
     
     WebSocketService::flush_outgoing_buffer(&mut sink, buffer.clone()).await.unwrap();
@@ -73,4 +87,196 @@ fn test_prepare_subscription_frame_with_seq() {
     let (output, _receipt_id) = prepare_subscription_frame(input);
     
     assert!(output.contains("last_seen_seq:123"));
+}
+
+#[tokio::test]
+async fn test_missing_connected_response_times_out() {
+    let outcome = run_connection_loop(
+        MockRead::pending(),
+        MockSink {
+            messages: Rc::new(RefCell::new(Vec::new())),
+            fail_on: None,
+        },
+        Rc::new(RefCell::new(Vec::new())),
+        test_timing(10),
+    )
+    .await;
+
+    assert_eq!(outcome, ConnectionOutcome::Failed);
+}
+
+#[tokio::test]
+async fn test_missing_subscription_receipt_times_out() {
+    let buffer = Rc::new(RefCell::new(vec![
+        "SUBSCRIBE\ndestination:/topic/general\n\n\0".to_string(),
+    ]));
+    let outcome = run_connection_loop(
+        MockRead::new(vec![connected_frame()], true),
+        MockSink {
+            messages: Rc::new(RefCell::new(Vec::new())),
+            fail_on: None,
+        },
+        buffer,
+        test_timing(10),
+    )
+    .await;
+
+    assert_eq!(outcome, ConnectionOutcome::Failed);
+}
+
+#[tokio::test]
+async fn test_flush_write_failure_is_not_a_stable_connection() {
+    let buffer = Rc::new(RefCell::new(vec!["SEND\ndestination:/topic/general\n\nhello\0".to_string()]));
+    let outcome = run_connection_loop(
+        MockRead::new(vec![connected_frame()], true),
+        MockSink {
+            messages: Rc::new(RefCell::new(Vec::new())),
+            fail_on: Some(2),
+        },
+        buffer,
+        test_timing(10),
+    )
+    .await;
+
+    assert_eq!(outcome, ConnectionOutcome::Failed);
+}
+
+#[tokio::test]
+async fn test_immediate_close_before_stability_interval_fails() {
+    let outcome = run_connection_loop(
+        MockRead::new(vec![connected_frame()], false),
+        MockSink {
+            messages: Rc::new(RefCell::new(Vec::new())),
+            fail_on: None,
+        },
+        Rc::new(RefCell::new(Vec::new())),
+        test_timing(10),
+    )
+    .await;
+
+    assert_eq!(outcome, ConnectionOutcome::Failed);
+}
+
+#[tokio::test]
+async fn test_connection_after_stability_interval_is_stable() {
+    let outcome = run_connection_loop(
+        MockRead::new(vec![connected_frame()], false),
+        MockSink {
+            messages: Rc::new(RefCell::new(Vec::new())),
+            fail_on: None,
+        },
+        Rc::new(RefCell::new(Vec::new())),
+        test_timing(0),
+    )
+    .await;
+
+    assert_eq!(outcome, ConnectionOutcome::Stable);
+}
+
+#[test]
+fn test_reconnection_backoff_increases_and_caps() {
+    assert_eq!(reconnection_backoff_ms(1), 2_000);
+    assert_eq!(reconnection_backoff_ms(2), 4_000);
+    assert_eq!(reconnection_backoff_ms(3), 8_000);
+    assert_eq!(reconnection_backoff_ms(4), 16_000);
+    assert_eq!(reconnection_backoff_ms(5), 30_000);
+}
+
+struct TestDelay;
+
+impl ConnectionDelay for TestDelay {
+    fn delay(&self, milliseconds: u64) -> ConnectionDelayFuture {
+        if milliseconds == 0 {
+            return Box::pin(futures::future::ready(()));
+        }
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+        })
+    }
+}
+
+struct MockRead {
+    messages: VecDeque<Result<Message, WebSocketError>>,
+    pending: bool,
+}
+
+impl MockRead {
+    fn new(messages: Vec<Message>, pending: bool) -> Self {
+        Self {
+            messages: messages.into_iter().map(Ok).collect(),
+            pending,
+        }
+    }
+
+    fn pending() -> Self {
+        Self {
+            messages: VecDeque::new(),
+            pending: true,
+        }
+    }
+}
+
+impl Stream for MockRead {
+    type Item = Result<Message, WebSocketError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        if let Some(message) = self.messages.pop_front() {
+            Poll::Ready(Some(message))
+        } else if self.pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    }
+}
+
+fn connected_frame() -> Message {
+    Message::Text(
+        "CONNECTED\nusername:user\nuser_id:00000000-0000-0000-0000-000000000000\n\n\0"
+            .to_string(),
+    )
+}
+
+fn test_timing(stability_ms: u64) -> ConnectionTiming {
+    ConnectionTiming {
+        response_timeout_ms: 1,
+        flush_delay_ms: 0,
+        stability_ms,
+    }
+}
+
+async fn run_connection_loop(
+    read: MockRead,
+    sink: MockSink,
+    buffer: Rc<RefCell<Vec<String>>>,
+    timing: ConnectionTiming,
+) -> ConnectionOutcome {
+    let (_tx, mut rx) = futures::channel::mpsc::channel(10);
+    let on_message = Callback::from(|_: (String, ChannelEntry)| {});
+    let on_system_message = Callback::from(|_: (String, String)| {});
+    let on_connected = Callback::from(|_: (String, Uuid)| {});
+    let on_status_change = Callback::from(|_: ConnectionStatus| {});
+    let on_subscription = Callback::from(|_: String| {});
+    let on_subscription_failure = Callback::from(|_: (String, String)| {});
+
+    WebSocketService::connection_loop_with_timing(
+        sink,
+        read,
+        &mut rx,
+        buffer,
+        &on_message,
+        &on_system_message,
+        &on_connected,
+        &on_status_change,
+        Rc::new(RefCell::new(SubscriptionManager::default())),
+        Rc::new(Cell::new(false)),
+        &on_subscription,
+        &on_subscription_failure,
+        timing,
+        &TestDelay,
+    )
+    .await
 }
