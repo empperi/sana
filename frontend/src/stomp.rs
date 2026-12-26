@@ -13,6 +13,16 @@ pub enum StompFrame {
     },
 }
 
+fn split_frame(text: &str) -> (&str, &str) {
+    if let Some(index) = text.find("\r\n\r\n") {
+        (&text[..index], &text[index + 4..])
+    } else if let Some(index) = text.find("\n\n") {
+        (&text[..index], &text[index + 2..])
+    } else {
+        (text, "")
+    }
+}
+
 pub fn parse_frame(text: &str) -> Option<StompFrame> {
     if text.starts_with("CONNECTED") {
         let mut username = String::new();
@@ -40,21 +50,26 @@ pub fn parse_frame(text: &str) -> Option<StompFrame> {
             return Some(StompFrame::Receipt { receipt_id });
         }
     } else if text.starts_with("ERROR") {
+        let (headers, body) = split_frame(text);
         let mut message = String::new();
         let mut destination = None;
         let mut receipt_id = None;
         let mut permanent = false;
-        let headers = text.split("\n\n").next().unwrap_or_default();
         for line in headers.lines() {
             if let Some(value) = line.strip_prefix("message:") {
                 message = value.trim().to_string();
             } else if let Some(value) = line.strip_prefix("destination:") {
-                destination = Some(value.trim().to_string());
+                let value = value.trim();
+                destination = (!value.is_empty()).then(|| value.to_string());
             } else if let Some(value) = line.strip_prefix("receipt-id:") {
-                receipt_id = Some(value.trim().to_string());
+                let value = value.trim();
+                receipt_id = (!value.is_empty()).then(|| value.to_string());
             } else if let Some(value) = line.strip_prefix("permanent:") {
                 permanent = value.trim() == "true";
             }
+        }
+        if message.is_empty() {
+            message = body.trim_end_matches('\0').to_string();
         }
         return Some(StompFrame::Error {
             message,

@@ -70,3 +70,25 @@ fn test_parse_permanent_error() {
         permanent: true
     }));
 }
+
+#[test]
+fn test_parse_error_crlf_body_and_empty_optional_headers() {
+    let frame = "ERROR\r\ndestination:/topic/general\r\nreceipt-id:\r\n\r\nSubscription failed\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "Subscription failed".to_string(),
+        destination: Some("/topic/general".to_string()),
+        receipt_id: None,
+        permanent: false
+    }));
+}
+
+#[test]
+fn test_parse_error_empty_message_uses_body() {
+    let frame = "ERROR\nmessage:\n\nfirst line\nsecond line\0";
+    assert_eq!(parse_frame(frame), Some(StompFrame::Error {
+        message: "first line\nsecond line".to_string(),
+        destination: None,
+        receipt_id: None,
+        permanent: false
+    }));
+}

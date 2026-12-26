@@ -5,6 +5,16 @@ use futures::{sink::Sink, task::{Context, Poll}};
 use gloo_net::websocket::{Message, WebSocketError};
 use std::pin::Pin;
 
+#[test]
+fn test_split_outgoing_frames_separates_subscriptions_from_raw_frames() {
+    let subscribe = "SUBSCRIBE\ndestination:/topic/general\n\n\0".to_string();
+    let send = "SEND\ndestination:/topic/general\n\nhello\0".to_string();
+    let (subscriptions, outgoing) = split_outgoing_frames(vec![subscribe.clone(), send.clone()]);
+
+    assert_eq!(subscriptions, vec![subscribe]);
+    assert_eq!(outgoing, vec![send]);
+}
+
 struct MockSink {
     pub messages: Rc<RefCell<Vec<String>>>,
 }

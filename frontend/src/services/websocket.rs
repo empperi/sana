@@ -56,6 +56,12 @@ struct SubscriptionHandler {
     on_failure: SubscriptionFailureCallback,
 }
 
+pub fn split_outgoing_frames(frames: Vec<String>) -> (Vec<String>, Vec<String>) {
+    frames
+        .into_iter()
+        .partition(|frame| frame.starts_with("SUBSCRIBE"))
+}
+
 impl WebSocketService {
     pub fn connect(
         on_message: MsgCallback,
@@ -273,16 +279,22 @@ impl WebSocketService {
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
     {
         let mut pending = HashSet::new();
+        let buffered = outgoing_buffer.borrow_mut().drain(..).collect::<Vec<_>>();
+        let (mut queued_subscriptions, ordinary) = split_outgoing_frames(buffered);
+        outgoing_buffer.borrow_mut().extend(ordinary);
         while let Ok(msg) = rx.try_recv() {
             if msg.starts_with("SUBSCRIBE") {
-                match Self::send_subscription(write, &subscriptions.manager, msg).await {
-                    Ok(receipt_id) => {
-                        if let Some(rid) = receipt_id { pending.insert(rid); }
-                    }
-                    Err(()) => return Err(()),
-                }
+                queued_subscriptions.push(msg);
             } else {
                 outgoing_buffer.borrow_mut().push(msg);
+            }
+        }
+        for msg in queued_subscriptions {
+            match Self::send_subscription(write, &subscriptions.manager, msg).await {
+                Ok(receipt_id) => {
+                    if let Some(rid) = receipt_id { pending.insert(rid); }
+                }
+                Err(()) => return Err(()),
             }
         }
 
