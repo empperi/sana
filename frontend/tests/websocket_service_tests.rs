@@ -202,6 +202,20 @@ async fn test_flush_outgoing_buffer_restores_failed_and_unsent_frames() {
     assert_eq!(buffer.borrow().as_slice(), ["msg2", "msg3"]);
 }
 
+#[test]
+fn test_try_send_to_channel_preserves_full_and_closed_frames() {
+    let (tx, rx) = futures::channel::mpsc::channel(0);
+    let mut tx = tx;
+    tx.try_send("first".to_string()).unwrap();
+
+    let full = try_send_to_channel(&mut tx, "second".to_string()).unwrap_err();
+    assert_eq!(full.frame, "second");
+
+    drop(rx);
+    let closed = try_send_to_channel(&mut tx, "third".to_string()).unwrap_err();
+    assert_eq!(closed.frame, "third");
+}
+
 struct TestDelay;
 
 impl ConnectionDelay for TestDelay {

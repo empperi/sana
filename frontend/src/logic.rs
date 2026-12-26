@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use crate::types::{ChatMessage, Channel, ChannelEntry, AttachmentMeta};
-use crate::services::websocket::{WebSocketService, ConnectionStatus, StompClient};
+use crate::types::{ChatMessage, Channel, ChannelEntry, AttachmentMeta, MessageType};
+use crate::services::websocket::{WebSocketService, ConnectionStatus, StompClient, SendError};
 use crate::stomp;
 use uuid::Uuid;
 use yew::prelude::*;
@@ -8,6 +8,7 @@ use gloo_net::http::Request;
 use web_sys::RequestCredentials;
 use std::rc::Rc;
 use std::cell::RefCell;
+use chrono::Utc;
 
 fn finalize_channel_join(
     channel: Channel,
@@ -18,7 +19,12 @@ fn finalize_channel_join(
     dispatch.emit(ChatAction::JoinChannel(channel.clone()));
 
     if let Some(service) = &*ws_service.borrow() {
-        service.send(stomp::create_subscribe_frame(&channel.name, None, None));
+        let frame = stomp::create_subscribe_frame(&channel.name, None, None);
+        if let Err(error) = service.try_send(frame) {
+            web_sys::console::error_1(
+                &format!("Failed to subscribe to {}: {}", channel.name, error.message).into(),
+            );
+        }
     }
 
     on_success.emit(channel.name);
@@ -409,4 +415,56 @@ impl ChatState {
     pub fn set_attachment_error(&mut self, error: Option<String>) {
         self.attachment_error = error;
     }
+}
+
+pub fn handle_send_message<C: StompClient>(
+    text: String,
+    state: &ChatState,
+    dispatch: &Callback<ChatAction>,
+    client: Option<&C>,
+) -> Result<(), SendError> {
+    let message_id = Uuid::new_v4();
+    let channel_name = state.current_channel.clone();
+    let channel_id = state
+        .channel_id_map
+        .get(&channel_name)
+        .cloned()
+        .unwrap_or_else(Uuid::nil);
+    let payload_str = if state.pending_attachments.is_empty() {
+        text.clone()
+    } else {
+        let attachment_ids: Vec<Uuid> = state.pending_attachments.iter().map(|a| a.id).collect();
+        serde_json::json!({
+            "message": text.clone(),
+            "attachment_ids": attachment_ids
+        })
+        .to_string()
+    };
+    let frame = stomp::create_send_frame(&channel_name, &message_id.to_string(), &payload_str);
+    let Some(client) = client else {
+        return Err(SendError {
+            frame,
+            message: "WebSocket service unavailable".to_string(),
+        });
+    };
+    client.try_send(frame)?;
+
+    let pending_msg = ChatMessage {
+        id: message_id,
+        channel_id,
+        user_id: state.user_id,
+        user: state.username.clone(),
+        timestamp: Utc::now(),
+        message: text,
+        pending: true,
+        seq: None,
+        msg_type: MessageType::Chat,
+        attachments: state.pending_attachments.clone(),
+    };
+    dispatch.emit(ChatAction::AddPendingMessage {
+        channel: channel_name,
+        msg: pending_msg,
+    });
+    dispatch.emit(ChatAction::ClearPendingAttachments);
+    Ok(())
 }

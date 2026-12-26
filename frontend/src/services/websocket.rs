@@ -66,23 +66,47 @@ pub fn reconnection_backoff_ms(attempt: u32) -> u32 {
     (2u32.pow(attempt.min(5)) * 1000).min(30_000)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendError {
+    pub frame: String,
+    pub message: String,
+}
+
 pub trait StompClient {
-    fn send(&self, frame: String);
+    fn try_send(&self, frame: String) -> Result<(), SendError>;
+}
+
+pub fn try_send_to_channel(
+    tx: &mut futures::channel::mpsc::Sender<String>,
+    frame: String,
+) -> Result<(), SendError> {
+    match tx.try_send(frame) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let message = if error.is_full() {
+                "channel full"
+            } else {
+                "channel closed"
+            };
+            Err(SendError {
+                frame: error.into_inner(),
+                message: message.to_string(),
+            })
+        }
+    }
 }
 
 pub struct WebSocketService {
-    tx: futures::channel::mpsc::Sender<String>,
+    tx: RefCell<futures::channel::mpsc::Sender<String>>,
     stop_tx: futures::channel::mpsc::Sender<()>,
     subscription_manager: Rc<RefCell<SubscriptionManager>>,
     retry_active: Rc<Cell<bool>>,
 }
 
 impl StompClient for WebSocketService {
-    fn send(&self, frame: String) {
-        let mut tx = self.tx.clone();
-        spawn_local(async move {
-            let _ = tx.send(frame).await;
-        });
+    fn try_send(&self, frame: String) -> Result<(), SendError> {
+        let mut tx = self.tx.borrow_mut();
+        try_send_to_channel(&mut tx, frame)
     }
 }
 
@@ -215,7 +239,7 @@ impl WebSocketService {
         });
 
         Self {
-            tx,
+            tx: RefCell::new(tx),
             stop_tx,
             subscription_manager,
             retry_active,
@@ -810,7 +834,8 @@ pub struct TestStompClient {
 }
 
 impl StompClient for TestStompClient {
-    fn send(&self, frame: String) {
+    fn try_send(&self, frame: String) -> Result<(), SendError> {
         self.sent_frames.borrow_mut().push(frame);
+        Ok(())
     }
 }

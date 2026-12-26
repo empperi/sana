@@ -65,7 +65,12 @@ pub fn use_chat_websocket(
                             let last_seq = messages.get(channel).and_then(|e| e.iter().rev().find_map(|entry| {
                                 if let ChannelEntry::Message(m) = entry { m.seq } else { None }
                             }));
-                            service.send(stomp::create_subscribe_frame(channel, None, last_seq));
+                            let frame = stomp::create_subscribe_frame(channel, None, last_seq);
+                            if let Err(error) = service.try_send(frame) {
+                                web_sys::console::error_1(
+                                    &format!("Failed to subscribe to {channel}: {}", error.message).into(),
+                                );
+                            }
                         }
                     }
                 }
@@ -120,7 +125,12 @@ fn create_on_status_change_callback(
         if status == ConnectionStatus::Connected {
             if let Some(service) = &*ws_service_ref.borrow() {
                 let service: &Rc<WebSocketService> = service;
-                service.send(stomp::create_subscribe_frame("system.channels", None, None));
+                let frame = stomp::create_subscribe_frame("system.channels", None, None);
+                if let Err(error) = service.try_send(frame) {
+                    web_sys::console::error_1(
+                        &format!("Failed to subscribe to system.channels: {}", error.message).into(),
+                    );
+                }
             }
         } else {
             dispatch.emit(ChatAction::ClearSubscriptions);
