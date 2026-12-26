@@ -19,7 +19,6 @@ fn finalize_channel_join(
 
     if let Some(service) = &*ws_service.borrow() {
         service.send(stomp::create_subscribe_frame(&channel.name, None, None));
-        dispatch.emit(ChatAction::AddSubscribedChannel(channel.name.clone()));
     }
 
     on_success.emit(channel.name);

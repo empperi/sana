@@ -4,10 +4,13 @@ use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 use crate::types::ChannelEntry;
 use std::rc::Rc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use gloo_timers::future::TimeoutFuture;
 use uuid::Uuid;
 use crate::stomp::{self, StompFrame};
+use crate::subscription::{
+    RetrySchedule, SubscriptionManager, SubscriptionOutcome, SubscriptionRequest,
+};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24,6 +27,8 @@ pub trait StompClient {
 pub struct WebSocketService {
     tx: futures::channel::mpsc::Sender<String>,
     stop_tx: futures::channel::mpsc::Sender<()>,
+    subscription_manager: Rc<RefCell<SubscriptionManager>>,
+    retry_active: Rc<Cell<bool>>,
 }
 
 impl StompClient for WebSocketService {
@@ -39,6 +44,15 @@ type MsgCallback = Callback<(String, ChannelEntry)>;
 type SysMsgCallback = Callback<(String, String)>;
 type ConnectedCallback = Callback<(String, Uuid)>;
 type StatusCallback = Callback<ConnectionStatus>;
+type SubscriptionCallback = Callback<String>;
+
+#[derive(Clone)]
+struct SubscriptionHandler {
+    manager: Rc<RefCell<SubscriptionManager>>,
+    retry_tx: futures::channel::mpsc::Sender<RetrySchedule>,
+    retry_active: Rc<Cell<bool>>,
+    on_success: SubscriptionCallback,
+}
 
 impl WebSocketService {
     pub fn connect(
@@ -46,12 +60,17 @@ impl WebSocketService {
         on_system_message: SysMsgCallback,
         on_connected: ConnectedCallback,
         on_status_change: StatusCallback,
+        on_subscription: SubscriptionCallback,
     ) -> Self {
         let (tx, mut rx) = futures::channel::mpsc::channel::<String>(100);
         let (stop_tx, mut stop_rx) = futures::channel::mpsc::channel::<()>(1);
         let outgoing_buffer = Rc::new(RefCell::new(Vec::<String>::new()));
+        let subscription_manager = Rc::new(RefCell::new(SubscriptionManager::default()));
+        let retry_active = Rc::new(Cell::new(false));
 
         let outgoing_buffer_clone = outgoing_buffer.clone();
+        let subscription_manager_clone = subscription_manager.clone();
+        let retry_active_clone = retry_active.clone();
         spawn_local(async move {
             let window = web_sys::window().unwrap();
             let location = window.location();
@@ -81,6 +100,8 @@ impl WebSocketService {
                     break;
                 }
 
+                retry_active_clone.set(false);
+                reset_subscription_manager(&subscription_manager_clone);
                 on_status_change.emit(ConnectionStatus::Reconnecting);
                 let mut connection_result = false;
                 let mut connection_stopped = false;
@@ -91,7 +112,8 @@ impl WebSocketService {
                     futures::select! {
                         res = Self::connection_loop(
                             write, read, &mut rx, outgoing_buffer_clone.clone(),
-                            &on_message, &on_system_message, &on_connected, &on_status_change
+                            &on_message, &on_system_message, &on_connected, &on_status_change,
+                            subscription_manager_clone.clone(), retry_active_clone.clone(), &on_subscription
                         ).fuse() => {
                             connection_result = res;
                         },
@@ -101,6 +123,8 @@ impl WebSocketService {
                     }
                 }
                 
+                retry_active_clone.set(false);
+                reset_subscription_manager(&subscription_manager_clone);
                 if connection_stopped { break; }
 
                 if connection_result {
@@ -134,10 +158,17 @@ impl WebSocketService {
             }
         });
 
-        Self { tx, stop_tx }
+        Self {
+            tx,
+            stop_tx,
+            subscription_manager,
+            retry_active,
+        }
     }
 
     pub fn stop(&self) {
+        self.retry_active.set(false);
+        reset_subscription_manager(&self.subscription_manager);
         let mut stop_tx = self.stop_tx.clone();
         spawn_local(async move {
             let _ = stop_tx.send(()).await;
@@ -154,26 +185,45 @@ impl WebSocketService {
         on_system_message: &SysMsgCallback,
         on_connected: &ConnectedCallback,
         on_status_change: &StatusCallback,
+        subscription_manager: Rc<RefCell<SubscriptionManager>>,
+        retry_active: Rc<Cell<bool>>,
+        on_subscription: &SubscriptionCallback,
     ) -> bool where 
         W: Sink<Message, Error = WebSocketError> + Unpin,
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
     {
         let mut read = read.fuse();
+        let (retry_tx, mut retry_rx) = futures::channel::mpsc::channel::<RetrySchedule>(100);
+        let subscriptions = SubscriptionHandler {
+            manager: subscription_manager,
+            retry_tx,
+            retry_active: retry_active.clone(),
+            on_success: on_subscription.clone(),
+        };
         if write.send(Message::Text(stomp::create_connect_frame())).await.is_err() { return false; }
 
-        if let Some((username, user_id)) = Self::wait_for_stomp_connected(&mut read, on_message, on_system_message, on_connected, on_status_change).await {
+        if let Some((username, user_id)) = Self::wait_for_stomp_connected(
+            &mut read, on_message, on_system_message, on_connected, on_status_change, &subscriptions
+        ).await {
+            retry_active.set(true);
             on_status_change.emit(ConnectionStatus::Connected);
             on_connected.emit((username, user_id));
         } else {
             return false;
         }
 
-        if Self::sync_subscriptions(&mut write, &mut read, rx, outgoing_buffer.clone(), on_message, on_system_message, on_connected, on_status_change).await.is_err() { return true; }
+        if Self::sync_subscriptions(
+            &mut write, &mut read, rx, outgoing_buffer.clone(), on_message, on_system_message,
+            on_connected, on_status_change, &subscriptions
+        ).await.is_err() { return true; }
         
         TimeoutFuture::new(500).await;
         if Self::flush_outgoing_buffer(&mut write, outgoing_buffer.clone()).await.is_err() { return true; }
 
-        Self::main_message_loop(write, read, rx, outgoing_buffer, on_message, on_system_message, on_connected, on_status_change).await;
+        Self::main_message_loop(
+            write, read, rx, outgoing_buffer, on_message, on_system_message, on_connected,
+            on_status_change, &subscriptions, &mut retry_rx
+        ).await;
         true
     }
 
@@ -183,6 +233,7 @@ impl WebSocketService {
         on_system_message: &SysMsgCallback,
         on_connected: &ConnectedCallback,
         on_status_change: &StatusCallback,
+        subscriptions: &SubscriptionHandler,
     ) -> Option<(String, Uuid)> 
     where R: Stream<Item = Result<Message, WebSocketError>> + Unpin 
     {
@@ -191,7 +242,9 @@ impl WebSocketService {
                 if let StompFrame::Connected { username, user_id } = frame {
                     return Some((username, user_id));
                 }
-                handle_incoming_frame(frame, on_message, on_system_message, on_connected, on_status_change);
+                handle_incoming_frame(
+                    frame, on_message, on_system_message, on_connected, on_status_change, subscriptions
+                );
             }
         }
         None
@@ -207,6 +260,7 @@ impl WebSocketService {
         on_system_message: &SysMsgCallback,
         on_connected: &ConnectedCallback,
         on_status_change: &StatusCallback,
+        subscriptions: &SubscriptionHandler,
     ) -> Result<(), ()>
     where 
         W: Sink<Message, Error = WebSocketError> + Unpin,
@@ -215,9 +269,12 @@ impl WebSocketService {
         let mut pending = HashSet::new();
         while let Ok(msg) = rx.try_recv() {
             if msg.starts_with("SUBSCRIBE") {
-                let (final_msg, receipt_id) = prepare_subscription_frame(msg);
-                if let Some(rid) = receipt_id { pending.insert(rid); }
-                if write.send(Message::Text(final_msg)).await.is_err() { return Err(()); }
+                match Self::send_subscription(write, &subscriptions.manager, msg).await {
+                    Ok(receipt_id) => {
+                        if let Some(rid) = receipt_id { pending.insert(rid); }
+                    }
+                    Err(()) => return Err(()),
+                }
             } else {
                 outgoing_buffer.borrow_mut().push(msg);
             }
@@ -227,11 +284,12 @@ impl WebSocketService {
             match read.next().await {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(frame) = stomp::parse_frame(&text) {
-                        if let StompFrame::Receipt { receipt_id } = frame {
-                            pending.remove(&receipt_id);
-                        } else {
-                            handle_incoming_frame(frame, on_message, on_system_message, on_connected, on_status_change);
+                        if let StompFrame::Receipt { receipt_id } = &frame {
+                            pending.remove(receipt_id);
                         }
+                        handle_incoming_frame(
+                            frame, on_message, on_system_message, on_connected, on_status_change, subscriptions
+                        );
                     }
                 }
                 _ => return Err(()),
@@ -267,6 +325,8 @@ impl WebSocketService {
         on_system_message: &SysMsgCallback,
         on_connected: &ConnectedCallback,
         on_status_change: &StatusCallback,
+        subscriptions: &SubscriptionHandler,
+        retry_rx: &mut futures::channel::mpsc::Receiver<RetrySchedule>,
     ) where 
         W: Sink<Message, Error = WebSocketError> + Unpin,
         R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
@@ -275,21 +335,89 @@ impl WebSocketService {
             futures::select! {
                 msg = read.next() => {
                     if let Some(Ok(Message::Text(text))) = msg {
-                        handle_incoming_message(text, on_message, on_system_message, on_connected, on_status_change);
+                        handle_incoming_message(
+                            text, on_message, on_system_message, on_connected, on_status_change, subscriptions
+                        );
                     } else {
                         break;
                     }
                 }
                 out_msg = rx.next() => {
                     if let Some(text) = out_msg {
-                        if write.send(Message::Text(text.clone())).await.is_err() {
-                            outgoing_buffer.borrow_mut().push(text);
-                            break;
+                        match Self::send_subscription(&mut write, &subscriptions.manager, text.clone()).await {
+                            Ok(_) => {}
+                            Err(()) => {
+                                outgoing_buffer.borrow_mut().push(text);
+                                break;
+                            }
+                        }
+                    }
+                }
+                retry_msg = retry_rx.next() => {
+                    if let Some(schedule) = retry_msg {
+                        if !subscriptions.retry_active.get() { continue; }
+                        let original_frame = schedule.request.frame.clone();
+                        match Self::send_subscription_retry(&mut write, &subscriptions.manager, schedule).await {
+                            Ok(_) => {}
+                            Err(()) => {
+                                outgoing_buffer.borrow_mut().push(original_frame);
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    pub async fn send_subscription<W>(
+        write: &mut W,
+        manager: &Rc<RefCell<SubscriptionManager>>,
+        msg: String,
+    ) -> Result<Option<String>, ()>
+    where
+        W: Sink<Message, Error = WebSocketError> + Unpin,
+    {
+        let prepared = prepare_subscription(msg);
+        let receipt_id = prepared
+            .request
+            .as_ref()
+            .map(|request| request.receipt_id.clone());
+        if let Some(request) = prepared.request {
+            let (next, accepted) = manager.borrow().start(request);
+            *manager.borrow_mut() = next;
+            if !accepted {
+                return Ok(None);
+            }
+        }
+        write.send(Message::Text(prepared.frame)).await.map_err(|_| ())?;
+        Ok(receipt_id)
+    }
+
+    pub async fn send_subscription_retry<W>(
+        write: &mut W,
+        manager: &Rc<RefCell<SubscriptionManager>>,
+        schedule: RetrySchedule,
+    ) -> Result<bool, ()>
+    where
+        W: Sink<Message, Error = WebSocketError> + Unpin,
+    {
+        let (frame, receipt_id) = prepare_subscription_frame(schedule.request.frame.clone());
+        let Some(receipt_id) = receipt_id else { return Ok(false); };
+        let request = SubscriptionRequest {
+            channel: schedule.request.channel.clone(),
+            frame: schedule.request.frame.clone(),
+            receipt_id,
+        };
+        let (next, accepted) = manager
+            .borrow()
+            .begin_retry(&schedule.request.channel, schedule.attempt, request);
+        *manager.borrow_mut() = next;
+        if !accepted {
+            return Ok(false);
+        }
+        write.send(Message::Text(frame)).await.map_err(|_| ())?;
+        Ok(true)
     }
 }
 
@@ -316,15 +444,101 @@ pub fn prepare_subscription_frame(msg: String) -> (String, Option<String>) {
     (msg, None)
 }
 
+struct PreparedSubscription {
+    frame: String,
+    request: Option<SubscriptionRequest>,
+}
+
+fn prepare_subscription(msg: String) -> PreparedSubscription {
+    let (frame, receipt_id) = prepare_subscription_frame(msg.clone());
+    let request = receipt_id.and_then(|receipt_id| {
+        subscription_channel(&msg).map(|channel| SubscriptionRequest {
+            channel,
+            frame: msg.clone(),
+            receipt_id,
+        })
+    });
+    PreparedSubscription { frame, request }
+}
+
+fn subscription_channel(msg: &str) -> Option<String> {
+    msg.lines()
+        .find(|line| line.starts_with("destination:/topic/"))
+        .and_then(|line| line.strip_prefix("destination:/topic/"))
+        .map(|channel| channel.trim().trim_end_matches('\0').to_string())
+}
+
+fn reset_subscription_manager(manager: &Rc<RefCell<SubscriptionManager>>) {
+    let cleared = manager.borrow().clear();
+    *manager.borrow_mut() = cleared;
+}
+
+impl SubscriptionHandler {
+    fn metadata(&self, channel: &str) {
+        let (next, succeeded) = self.manager.borrow().metadata(channel);
+        *self.manager.borrow_mut() = next;
+        if let Some(channel) = succeeded {
+            self.emit_success(channel);
+        }
+    }
+
+    fn error(&self, destination: Option<&str>, receipt_id: Option<&str>, message: String) {
+        let (next, _) = self.manager.borrow().error(destination, receipt_id, message);
+        *self.manager.borrow_mut() = next;
+    }
+
+    fn receipt(&self, receipt_id: &str) {
+        let (next, outcome) = self.manager.borrow().receipt(receipt_id);
+        *self.manager.borrow_mut() = next;
+        self.handle_outcome(outcome);
+    }
+
+    fn emit_success(&self, channel: String) {
+        if channel != "system.channels" {
+            self.on_success.emit(channel);
+        }
+    }
+
+    fn handle_outcome(&self, outcome: SubscriptionOutcome) {
+        match outcome {
+            SubscriptionOutcome::Succeeded(channel) => self.emit_success(channel),
+            SubscriptionOutcome::Retry(schedule) => self.schedule_retry(schedule),
+            SubscriptionOutcome::Failed { channel, message } => {
+                web_sys::console::error_1(
+                    &format!("Subscription failed for {channel}: {message}").into(),
+                );
+            }
+            SubscriptionOutcome::Ignored => {}
+        }
+    }
+
+    fn schedule_retry(&self, schedule: RetrySchedule) {
+        if !self.retry_active.get() {
+            return;
+        }
+        let mut retry_tx = self.retry_tx.clone();
+        let retry_active = self.retry_active.clone();
+        spawn_local(async move {
+            TimeoutFuture::new(schedule.delay_ms).await;
+            if retry_active.get() {
+                let _ = retry_tx.send(schedule).await;
+            }
+        });
+    }
+}
+
 fn handle_incoming_message(
     text: String,
     on_message: &MsgCallback,
     on_system_message: &SysMsgCallback,
     on_connected: &ConnectedCallback,
     on_status_change: &StatusCallback,
+    subscriptions: &SubscriptionHandler,
 ) {
     if let Some(frame) = stomp::parse_frame(&text) {
-        handle_incoming_frame(frame, on_message, on_system_message, on_connected, on_status_change);
+        handle_incoming_frame(
+            frame, on_message, on_system_message, on_connected, on_status_change, subscriptions
+        );
     }
 }
 
@@ -334,6 +548,7 @@ fn handle_incoming_frame(
     on_system_message: &SysMsgCallback,
     on_connected: &ConnectedCallback,
     on_status_change: &StatusCallback,
+    subscriptions: &SubscriptionHandler,
 ) {
     match frame {
         StompFrame::Connected { username, user_id } => {
@@ -350,6 +565,9 @@ fn handle_incoming_frame(
                             if let ChannelEntry::Message(ref mut chat_msg) = entry {
                                 if seq.is_some() { chat_msg.seq = seq; }
                             }
+                            if matches!(&entry, ChannelEntry::Metadata { .. }) {
+                                subscriptions.metadata(channel_name);
+                            }
                             on_message.emit((channel_name.to_string(), entry));
                         }
                         Err(e) => {
@@ -359,8 +577,13 @@ fn handle_incoming_frame(
                 }
             }
         }
-        StompFrame::Receipt { .. } => {}
-        StompFrame::Error { message, .. } => {
+        StompFrame::Receipt { receipt_id } => subscriptions.receipt(&receipt_id),
+        StompFrame::Error { message, destination, receipt_id } => {
+            subscriptions.error(
+                destination.as_deref(),
+                receipt_id.as_deref(),
+                message.clone(),
+            );
             web_sys::console::error_1(&format!("STOMP Error: {}", message).into());
         }
     }

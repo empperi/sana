@@ -26,11 +26,13 @@ pub fn use_chat_websocket(
                 let on_connected = create_on_connected_callback(dispatch.clone());
                 let on_status_change = create_on_status_change_callback(dispatch.clone(), ws_service_ref.clone());
 
+                let on_subscription = create_on_subscription_callback(dispatch.clone());
                 let service = Rc::new(WebSocketService::connect(
                     on_message, 
                     on_system_message, 
                     on_connected, 
-                    on_status_change
+                    on_status_change,
+                    on_subscription
                 ));
                 *ws_service_ref.borrow_mut() = Some(service);
             }
@@ -45,7 +47,6 @@ pub fn use_chat_websocket(
     }
 
     {
-        let dispatch = ctx.dispatch.clone();
         let ws_service_ref = ws_service.clone();
         let ctx = ctx.clone();
         let channels = ctx.state.channels.clone();
@@ -63,7 +64,6 @@ pub fn use_chat_websocket(
                                 if let ChannelEntry::Message(m) = entry { m.seq } else { None }
                             }));
                             service.send(stomp::create_subscribe_frame(channel, None, last_seq));
-                            dispatch.emit(ChatAction::AddSubscribedChannel(channel.clone()));
                         }
                     }
                 }
@@ -73,6 +73,12 @@ pub fn use_chat_websocket(
     }
 
     ws_service
+}
+
+fn create_on_subscription_callback(dispatch: Callback<ChatAction>) -> Callback<String> {
+    Callback::from(move |channel| {
+        dispatch.emit(ChatAction::AddSubscribedChannel(channel));
+    })
 }
 
 fn create_on_message_callback(dispatch: Callback<ChatAction>) -> Callback<(String, ChannelEntry)> {

@@ -114,7 +114,7 @@ Any retry for those paths requires separate approval.
   Keep the typed text and attachments and show an error; because `ChatWindow::on_submit` clears the input
   unconditionally, `on_send_message` must report success or failure. Define terminal failure behavior. Migrate
   read-marker and subscription callers with the API change; Phase 4 owns read-marker retry.
-- [ ] **TDD: retry failed channel subscriptions.** Add tests first in
+- [x] **TDD: retry failed channel subscriptions.** Add tests first in
   `frontend/tests/websocket_service_tests.rs` and `frontend/tests/state_tests.rs` for a failed `SUBSCRIBE` followed
   by a retry on the same socket, persistent failure, and no duplicate in-flight subscribes. Update
   `frontend/src/logic.rs` (`finalize_channel_join`) and `frontend/src/hooks/use_chat_websocket.rs` so
@@ -123,6 +123,8 @@ Any retry for those paths requires separate approval.
   in-flight subscribes, and schedule retries explicitly. `use_chat_websocket` depends only on `(channels, status)`,
   so use explicit retry state/scheduling rather than tightly looping on dependency changes. Coordinate with the error
   and connection tasks. Implement this before logout so logout can cancel pending retries.
+  Deferred edge cases: missing-response timeouts and logout cancellation remain separate tasks because
+  they require lifecycle/generation state; this step does not claim to handle them.
 - [ ] **TDD: reset state and cancel work on logout.** Add tests first in
   `frontend/tests/state_tests.rs` and `frontend/tests/logic_tests.rs` for logout followed by another user's login,
   including component dispatch and cancellation/generation behavior. Add the appropriate `ChatAction` in
