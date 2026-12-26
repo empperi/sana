@@ -59,6 +59,47 @@ async fn test_existing_stream_behind_database_is_refused() {
 }
 
 #[tokio::test]
+async fn test_archiver_retries_initialization_after_stream_behind_database() {
+    let ctx = TestContext::new("test_stream_initialization_retry").await;
+    let (nats_client, jetstream) = nats_context().await;
+    let stream_name = unique_stream_name();
+    let subject_prefix = format!("test-{}", Uuid::new_v4());
+    let (channel, user) = seed_database_sequence(&ctx.pool, 175).await;
+
+    jetstream
+        .create_stream(stream_config(&stream_name, 1, &subject_prefix))
+        .await
+        .unwrap();
+    let state = AppState::new(nats_client, jetstream.clone(), ctx.pool.clone());
+    archiver::start_with_durable_and_stream(
+        state,
+        format!("test-archiver-{}", Uuid::new_v4()),
+        stream_name.clone(),
+        subject_prefix.clone(),
+    )
+    .await;
+
+    // Let the first initialization attempt fail and enter its retry delay.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // Removing the invalid stream lets a retry initialize it from the database sequence.
+    jetstream.delete_stream(&stream_name).await.unwrap();
+    wait_for_stream(&jetstream, &stream_name).await;
+    publish_messages(
+        &jetstream,
+        &subject_prefix,
+        &channel.name,
+        channel.id,
+        &user,
+        1,
+    )
+    .await;
+
+    let sequences = wait_for_new_sequences(&ctx.pool, channel.id, 175, 1).await;
+    assert_eq!(sequences, vec![176]);
+    jetstream.delete_stream(&stream_name).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_new_stream_archives_all_200_messages_after_sequence_175() {
     let ctx = TestContext::new("test_stream_sequence_recovery").await;
     let (nats_client, jetstream) = nats_context().await;

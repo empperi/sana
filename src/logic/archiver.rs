@@ -125,6 +125,43 @@ pub async fn start_with_durable(state: AppState, durable_name: String) {
     .await;
 }
 
+async fn initialize_deliver_policy(
+    state: &AppState,
+    stream_name: &str,
+    subject_prefix: &str,
+) -> anyhow::Result<async_nats::jetstream::consumer::DeliverPolicy> {
+    crate::logic::stream::ensure_stream_with_subjects(
+        &state.jetstream,
+        &state.db_pool,
+        stream_name,
+        vec![format!("{subject_prefix}.>")],
+    )
+    .await?;
+
+    let mut stream = state.jetstream.get_stream(stream_name).await?;
+    let info = stream.info().await?;
+    let first_stream_seq = info.state.first_sequence;
+    let mut tx = state.db_pool.begin().await?;
+    let last_db_seq = crate::db::messages::get_max_seq(&mut tx).await?;
+    tx.commit().await?;
+
+    match last_db_seq {
+        Some(db_seq) => {
+            let next_seq = db_seq
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("database sequence overflow"))?;
+            if next_seq >= first_stream_seq {
+                Ok(async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
+                    start_sequence: next_seq,
+                })
+            } else {
+                Ok(async_nats::jetstream::consumer::DeliverPolicy::All)
+            }
+        }
+        None => Ok(async_nats::jetstream::consumer::DeliverPolicy::All),
+    }
+}
+
 pub async fn start_with_durable_and_stream(
     state: AppState,
     durable_name: String,
@@ -132,47 +169,21 @@ pub async fn start_with_durable_and_stream(
     subject_prefix: String,
 ) {
     let jetstream = state.jetstream.clone();
-    
-    if let Err(error) = crate::logic::stream::ensure_stream_with_subjects(
-        &jetstream,
-        &state.db_pool,
-        &stream_name,
-        vec![format!("{subject_prefix}.>")],
-    )
-    .await
-    {
-        tracing::error!("Archiver: Stream initialization failed: {error}");
-        return;
-    }
-
-    let deliver_policy = match jetstream.get_stream(&stream_name).await {
-        Ok(mut stream) => {
-            let info = stream.info().await.ok();
-            let first_stream_seq = info.map(|i| i.state.first_sequence).unwrap_or(1);
-            
-            let tx = state.db_pool.begin().await.ok();
-            let last_db_seq = if let Some(mut t) = tx {
-                crate::db::messages::get_max_seq(&mut t).await.unwrap_or(None)
-            } else {
-                None
-            };
-
-            match last_db_seq {
-                Some(db_seq) if db_seq + 1 >= first_stream_seq => {
-                    async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence { start_sequence: db_seq + 1 }
-                },
-                _ => async_nats::jetstream::consumer::DeliverPolicy::All
-            }
-        },
-        Err(e) => {
-            tracing::error!("Archiver: Failed to get stream: {}", e);
-            async_nats::jetstream::consumer::DeliverPolicy::All
-        }
-    };
-
-    tracing::info!("Archiver: Starting with durable '{}' and deliver policy: {:?}", durable_name, deliver_policy);
 
     tokio::spawn(async move {
+        let deliver_policy = loop {
+            match initialize_deliver_policy(&state, &stream_name, &subject_prefix).await {
+                Ok(policy) => break policy,
+                Err(error) => {
+                    tracing::error!(
+                        "Archiver: Stream initialization failed: {error}. Retrying in {:?}",
+                        RECONNECT_DELAY
+                    );
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                }
+            }
+        };
+        tracing::info!("Archiver: Starting with durable '{}' and deliver policy: {:?}", durable_name, deliver_policy);
         tracing::info!("Archiver: Background task started");
         loop {
             let stream = match jetstream.get_stream(&stream_name).await {

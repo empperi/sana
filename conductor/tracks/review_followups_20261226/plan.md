@@ -142,30 +142,46 @@ Any retry for those paths requires separate approval.
   Skipped as out of scope: HTTP create/join retries, Phase 4 work, `src/logic/nats.rs`, and the active correctness
   track's server-publish failed-message/read-marker work.
 
+### Phase 3 leftovers (approved follow-up)
+
+- [ ] **TDD: retry archiver initialization.** Update `start_with_durable_and_stream` in `src/logic/archiver.rs`
+  so stream initialization and `deliver_policy` determination are retried instead of returning when initialization
+  fails. Preserve the durable consumer and existing delivery policy behavior.
+- [ ] **TDD: isolate archiver test streams and improve setup errors.** Tests must never use the real `SANA` stream;
+  use unique stream names and delete them afterwards. When the app refuses a stream because the database is
+  unavailable, the error must explain how to fix it.
+
 ## Phase 4 — Authentication, sessions, and destination round-trip checks
 
-- [ ] **TDD: registration lookup errors.** Add tests first in `tests/api_tests.rs` for `Ok(None)`, `Ok(Some(_))`,
-  and database failure. Update `src/auth.rs` (`register`) so a lookup failure returns `500 Internal Server Error`,
-  is not reported as a conflict, and does not create a user.
-- [ ] **TDD: session and current-user errors.** Add tests first in `tests/session_logic_tests.rs` and
-  `tests/db/sessions_tests.rs` for transient database failures versus missing/expired sessions. Change
-  `sessions::validate` (`src/logic/sessions.rs:17-53`) to return `Result<Option<Uuid>, ...>` instead of
-  `Option<Uuid>`, and remove `state.session_cache.remove(&session_id)` from the DB `Err` branch (`sessions.rs:47`)
-  so concurrent valid cache entries are not evicted on transient errors. Update all callers and tests: `me()`
-  (`src/auth.rs:182`, also propagating `get_user_by_id` DB errors as `500`), `UserSession::from_request_parts`
-  (`src/auth.rs:37`, mapping DB `Err` to `500`), `ws_handler` (`src/ws.rs:38`, mapping DB `Err` to `500`), and
-  existing `Option<Uuid>` assertions in `tests/session_logic_tests.rs:26,30,37,46,84`.
-- [ ] **TDD: STOMP destination round trips.** Add tests first in `tests/stomp_tests.rs`, `tests/ws_logic_tests.rs`,
-  and `frontend/tests/stomp_tests.rs` for accepted names containing colons and other non-control edge cases. Verify
-  formatting and parsing across server and frontend. Do not duplicate the active correctness track's channel-name
-  validation; change formatting only if a concrete failing round trip is demonstrated.
-- [ ] **TDD: retry unknown read markers across replicas.** Add a regression test with two replicas sharing one
-  durable consumer. Cover a read marker arriving before its message commits, then verify bounded retries with a
-  short delay before acknowledgement. Implement the retry behavior in Phase 4.
-- [ ] Conductor — User Manual Verification 'Phase 4' (Protocol in workflow.md): exercise registration with a
-  database lookup failure, expired/missing sessions, transient session-database failures, and destination names
-  containing colons. Confirm the expected 500/401 behavior and successful round trips. Run the focused auth,
-  session, and STOMP tests.
+- [ ] **TDD: auth check retry and visible failure.** Update `frontend/src/hooks/use_auth_check.rs` so only `401`
+  navigates to login. All other failures replace `Loading...` with a visible error and manual retry button and
+  keep retrying with capped backoff; never give up permanently. Cancel the retry timer on unmount. Add focused
+  frontend tests for status handling, retry exhaustion/backoff, manual retry, and unmount cancellation.
+- [ ] **TDD: atomic registration and conflict handling.** Add tests first in `tests/api_tests.rs` for lookup
+  `Ok(None)`, `Ok(Some(_))`, and database failure. A lookup failure returns `500 Internal Server Error` and does
+  not create a user. Create the user, general-channel membership, and session in ONE transaction, using
+  `db_sessions::create_session` before commit. Map SQLSTATE `23505` on username to `409 Conflict`. Test two truly
+  simultaneous registrations with the same name. Note the ownership in
+  `conductor/tracks/correctness_quick_wins_20260713/plan.md`; leave `create_channel` to that track.
+- [ ] **TDD: session and current-user errors.** Change `sessions::validate` (`src/logic/sessions.rs`) to return
+  `Result<Option<Uuid>, ...>`. Store `expires_at` in the cache and never accept an expired session. Keep the 60 s
+  cache limit; after that a database error is `500`, not `401`. A database error must not evict a cache entry.
+  Update all callers and tests, including `me()`, `UserSession::from_request_parts`, and `ws_handler`; `/me` may
+  return `500` during an outage. Document that logout on another replica can take up to 60 s to propagate. Check
+  whether a `validate()` running during logout can put the session back in the cache, and fix that race if present.
+- [ ] **TDD: STOMP destination round trips (tests only unless a failure requires a fix).** Add tests first in
+  `tests/stomp_tests.rs`, `tests/ws_logic_tests.rs`, and `frontend/tests/stomp_tests.rs` for accepted names
+  containing colons and other non-control edge cases. Verify formatting and parsing across server and frontend.
+  Do not duplicate the active correctness track's channel-name validation.
+- [ ] **TDD: retry unknown read markers across replicas.** Implement the retry behavior in this phase. Only when
+  the message does not exist yet, use `AckKind::Nak(Some(delay))` and `message.info().delivered`; after 5
+  deliveries, log and ack. Use no in-process counter and no sleep in the handler. Older markers, missing channels,
+  and non-members are acked at once. Database outages stay unacknowledged as today. Add a regression test with
+  two archivers on one durable consumer covering a marker arriving before its message commits.
+- [ ] Conductor — User Manual Verification 'Phase 4' (Protocol in workflow.md): exercise the auth-check retry and
+  manual retry UI, simultaneous registration and username conflict, session database outages and replica logout
+  propagation, read-marker retry with two archivers, and destination names containing colons. Confirm the expected
+  400/401/409/500 behavior and successful round trips. Run the focused auth, session, archiver, and STOMP tests.
 
 ## Phase 5 — Final verification
 
