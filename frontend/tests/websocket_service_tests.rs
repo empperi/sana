@@ -211,6 +211,17 @@ async fn test_flush_outgoing_buffer_restores_failed_and_unsent_frames() {
 }
 
 #[test]
+fn test_closed_send_channel_rejects_send_immediately() {
+    let (mut tx, _rx) = futures::channel::mpsc::channel(1);
+    close_send_channel(&mut tx);
+
+    let error = try_send_to_channel(&mut tx, "after stop".to_string()).unwrap_err();
+
+    assert_eq!(error.message, "channel closed");
+    assert_eq!(error.frame, "after stop");
+}
+
+#[test]
 fn test_try_send_to_channel_preserves_full_and_closed_frames() {
     let (tx, rx) = futures::channel::mpsc::channel(0);
     let mut tx = tx;

@@ -96,6 +96,10 @@ pub trait StompClient {
     fn try_send(&self, frame: String) -> Result<(), SendError>;
 }
 
+pub fn close_send_channel(tx: &mut futures::channel::mpsc::Sender<String>) {
+    tx.close_channel();
+}
+
 pub fn try_send_to_channel(
     tx: &mut futures::channel::mpsc::Sender<String>,
     frame: String,
@@ -260,10 +264,11 @@ impl WebSocketService {
     pub fn stop(&self) {
         self.retry_active.set(false);
         reset_subscription_manager(&self.subscription_manager);
+        let mut tx = self.tx.borrow_mut();
+        close_send_channel(&mut tx);
+        drop(tx);
         let mut stop_tx = self.stop_tx.clone();
-        spawn_local(async move {
-            let _ = stop_tx.send(()).await;
-        });
+        stop_tx.close_channel();
     }
 
     #[allow(clippy::too_many_arguments)]
