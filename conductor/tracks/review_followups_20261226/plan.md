@@ -186,16 +186,18 @@ Any retry for those paths requires separate approval.
 
 ## Phase 5 — Final verification
 
-- [ ] Run the affected backend and frontend test files for every changed behavior, including the new edge cases and
+- [x] Run the affected backend and frontend test files for every changed behavior, including the new edge cases and
   concurrent attachment cases.
-- [ ] Run `cargo clippy -- -D warnings` in the backend crate and in `frontend/`; fix every warning introduced by
+- [x] Run `cargo clippy -- -D warnings` in the backend crate and in `frontend/`; fix every warning introduced by
   these changes.
-- [ ] Run the required E2E suite with
+- [x] Run the required E2E suite with
   `docker compose -f docker-compose.e2e.yml --project-name sana-e2e up --wait --build`, then from `e2e/` run
   `npx playwright test --reporter=list`.
-  Full result: 34 passed (17 Chromium and 17 Firefox), including the PDF fallback/manual-download test in both
+  Full result: 44 passed (22 Chromium and 22 Firefox), including the PDF fallback/manual-download test in both
   browsers. The stack was rebuilt with `--build`; host port 4222 was occupied, so a temporary 4224 override was used.
   The earlier Firefox 403 was caused by stale database/NATS stream sequences; recreating the dedicated stack resolved it.
   The `05bcba5` baseline passed with Playwright 1.58.2/Firefox 146; browser version alone did not explain the failure.
 - [ ] Confirm the active tracks' acceptance criteria remain separately satisfied and no fan-out acknowledgement or
-  history/scaling implementation was duplicated here. Not independently revalidated in this final pass.
+  history/scaling implementation was duplicated here. Phase 5 finding: the active-track plans remain unchecked and
+  their acceptance criteria are not independently satisfied. No track implementation was performed; manual
+  verification boxes remain for the user.
