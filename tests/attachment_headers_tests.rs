@@ -2,6 +2,14 @@ use axum::http::HeaderValue;
 use sana::attachments::format_content_disposition;
 
 #[test]
+fn safe_ascii_filename_uses_legacy_content_disposition() {
+    assert_eq!(
+        format_content_disposition("test.pdf"),
+        "attachment; filename=\"test.pdf\""
+    );
+}
+
+#[test]
 fn non_ascii_filename_produces_valid_content_disposition() {
     let value = format_content_disposition("résumé.pdf");
     assert_single_line_header(&value);

@@ -30,6 +30,9 @@ pub fn format_content_disposition(original_filename: &str) -> String {
         original_filename
     };
     let fallback = ascii_fallback(normalized_filename);
+    if original_filename == fallback.as_str() {
+        return format!("attachment; filename=\"{}\"", fallback);
+    }
     let encoded = rfc5987_encode(normalized_filename);
     format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", fallback, encoded)
 }
