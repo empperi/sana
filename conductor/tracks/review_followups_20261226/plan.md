@@ -78,49 +78,54 @@
 
 ## Phase 3 — Frontend STOMP, connection, and logout reliability
 
-- [ ] **TDD: parse STOMP `ERROR` frames.** Add tests first in `frontend/tests/stomp_tests.rs` for an error frame
-  and its payload. Update `frontend/src/stomp.rs` to produce `StompFrame::Error`, making the handler in
-  `frontend/src/services/websocket.rs` reachable and able to report the failure. Coordinate with the active
-  correctness track's `message_id` extension without duplicating it.
-- [ ] **TDD: preserve failed local send handoffs.** Extract the send-handoff orchestration from
-  `frontend/src/main.rs` (`handle_send_message`) into `frontend/src/logic.rs` so `frontend/tests/logic_tests.rs`
-  can import and test it directly (`main.rs` is a binary crate and cannot be imported from `frontend/tests/`). Add
-  tests first in `frontend/tests/websocket_service_tests.rs` and `frontend/tests/logic_tests.rs` for a missing or
-  failed local send handoff. Change `StompClient::send` (`frontend/src/services/websocket.rs:20-36`) from
-  `spawn_local` fire-and-forget to synchronous `try_send` returning `Result<(), ...>`, and update
-  `TestStompClient` (`websocket.rs:370`) plus all call sites (`frontend/src/logic.rs:21`,
-  `frontend/src/main.rs:107,257`, `frontend/src/hooks/use_chat_websocket.rs:65,107`). Gate `AddPendingMessage` and
-  `ClearPendingAttachments` on a successful local handoff. Keep the decision in business logic; do not let
-  components mutate global state directly.
+HTTP create/join retry behavior is outside Phase 3 scope; the existing log-and-return behavior remains unchanged.
+Any retry for those paths requires separate approval.
+
+- [ ] **TDD: correlate STOMP errors and subscription outcomes.** Add tests first in
+  `frontend/tests/stomp_tests.rs` and `frontend/tests/websocket_service_tests.rs` for structured `ERROR` frames
+  (message, destination, optional receipt ID), `ERROR` followed by `RECEIPT`, `Metadata` success, missing responses,
+  and duplicate/system-channel cases. Update `frontend/src/stomp.rs` and `frontend/src/services/websocket.rs` so
+  errors are not dropped and both initial synchronization and the main loop handle `ERROR`, `RECEIPT`, and
+  `Metadata`. `RECEIPT` is not success; ordinary channel success requires `Metadata`. Define separate behavior for
+  `system.channels` and duplicate active subscriptions. Coordinate with the active correctness track's `message_id`
+  extension without duplicating it.
+- [ ] **TDD: make connection setup and reconnect failures explicit.** Add tests first in
+  `frontend/tests/websocket_service_tests.rs` for partial setup, missing `CONNECTED`/receipt responses, read/write
+  failures, and persistent-failure backoff. Extract or inject delays/timeouts so these paths can be tested without
+  browser-only FFI. Update `frontend/src/services/websocket.rs` (`connection_loop`) so partial setup failures return
+  `false`; reset reconnect `attempts` only after a fully successful connection, preserving `Disconnected` status
+  and exponential backoff. Cover main-loop termination as well as setup failures.
+- [ ] **TDD: preserve outgoing frames.** Add tests first in `frontend/tests/websocket_service_tests.rs` with a
+  failing sink after one or more frames, including newer frames enqueued during failure. Update
+  `flush_outgoing_buffer` in `frontend/src/services/websocket.rs` so the failed frame and every remaining unsent
+  frame are restored to the **front** of `outgoing_buffer` in their original order. Also preserve and order the
+  current frame when `main_message_loop` encounters a write error.
+- [ ] **TDD: preserve failed local send handoffs.** Add tests first in `frontend/tests/websocket_service_tests.rs`
+  and `frontend/tests/logic_tests.rs` for a missing service, closed/full channel, and persistent send failure.
+  Extract `handle_send_message` from `frontend/src/main.rs` into a public `frontend/src/logic.rs` helper generic
+  over `StompClient`. Change `StompClient::send` in `frontend/src/services/websocket.rs` from `spawn_local`
+  fire-and-forget to synchronous `try_send` returning `Result<(), ...>`; update `TestStompClient` and all call sites
+  (`frontend/src/logic.rs:21`, `frontend/src/main.rs:107,257`,
+  `frontend/src/hooks/use_chat_websocket.rs:65,107`). Gate `AddPendingMessage` and `ClearPendingAttachments` on a
+  successful local handoff, preserve the failed frame, and define bounded retry or terminal failure behavior.
+  Migrate read-marker and subscription callers with the API change, but do not implement Phase 4 read-marker retry.
+- [ ] **TDD: reset state and cancel work on logout.** Add tests first in `frontend/tests/state_tests.rs` and
+  `frontend/tests/logic_tests.rs` for logout followed by another user's login, including component dispatch and
+  cancellation/generation behavior. Add the appropriate `ChatAction` in `frontend/src/logic.rs` and
+  `frontend/src/state.rs`, and invoke it from `frontend/src/components/profile_menu.rs`. Reset messages, channels,
+  unread/read state, pending attachments, subscriptions, and retry work; define failed logout behavior explicitly.
 - [ ] **TDD: retry failed channel subscriptions.** Add tests first in
-  `frontend/tests/websocket_service_tests.rs` and `frontend/tests/state_tests.rs` for a failed `SUBSCRIBE`
-  followed by a retry on the same socket. Update `frontend/src/logic.rs` (`finalize_channel_join`) and
-  `frontend/src/hooks/use_chat_websocket.rs` so `AddSubscribedChannel` is emitted only after the channel's
-  `Metadata` entry is received; a `RECEIPT` is also emitted on failure and is not a success signal. Retry with
-  bounded backoff while connected, prevent duplicate in-flight subscribes, and schedule retries explicitly.
-  `use_chat_websocket` depends only on `(channels, status)`, so clearing `subscribed_channels` alone will not
-  retrigger the effect; do not add it to dependencies without a delay, which could tightly loop while the database
-  is down. Coordinate with the `StompFrame::Error` task and preserve `RECEIPT` synchronization. Documentation only
-  in this follow-up.
-- [ ] **TDD: connection setup and reconnect state.** Extract/inject the `TimeoutFuture::new(500)` delay in
-  `frontend/src/services/websocket.rs:173` (e.g. a `connection_loop_with_delay` helper accepting a delay closure or
-  future) so native `#[tokio::test]` in `frontend/tests/websocket_service_tests.rs` can test
-  `flush_outgoing_buffer` failures without panicking on `wasm-bindgen` FFI. Add tests first in
-  `frontend/tests/websocket_service_tests.rs` for subscription synchronization and outgoing-buffer flush failures.
-  Update `frontend/src/services/websocket.rs` (`connection_loop`) so partial setup failures return `false`; reset
-  reconnect `attempts` only after a fully successful connection, preserving `Disconnected` status and exponential
-  backoff.
-- [ ] **TDD: outgoing-buffer preservation.** Add tests first in `frontend/tests/websocket_service_tests.rs` with
-  a failing sink after one or more frames. Update `flush_outgoing_buffer` in `frontend/src/services/websocket.rs`
-  so the failed frame and every remaining unsent frame (`msgs[i..]`) are restored to the **front** of
-  `outgoing_buffer` in their original order (even if newer frames were enqueued).
-- [ ] **TDD: logout state reset.** Add tests first in `frontend/tests/state_tests.rs` and
-  `frontend/tests/logic_tests.rs` for logout followed by another user's login. Add the appropriate `ChatAction` in
-  `frontend/src/logic.rs` and `frontend/src/state.rs`, and invoke it from `frontend/src/components/profile_menu.rs`
-  so messages, channels, unread markers, and pending attachments are reset.
-- [ ] Conductor — User Manual Verification 'Phase 3' (Protocol in workflow.md): parse and display an `ERROR` frame;
+  `frontend/tests/websocket_service_tests.rs` and `frontend/tests/state_tests.rs` for a failed `SUBSCRIBE` followed
+  by a retry on the same socket, persistent failure, and no duplicate in-flight subscribes. Update
+  `frontend/src/logic.rs` (`finalize_channel_join`) and `frontend/src/hooks/use_chat_websocket.rs` so
+  `AddSubscribedChannel` is emitted only after the ordinary channel's `Metadata` entry is received; a `RECEIPT` is
+  not a success signal. Retry with bounded backoff while connected, prevent duplicate in-flight subscribes, and
+  schedule retries explicitly. `use_chat_websocket` depends only on `(channels, status)`, so use explicit retry
+  state/scheduling rather than tightly looping on dependency changes. Coordinate with the error and connection tasks.
+- [~] Conductor — User Manual Verification 'Phase 3' (Protocol in workflow.md): parse and display an `ERROR` frame;
   simulate failed send handoff and partial connection setup; fail an outgoing write mid-flush and inspect buffer
-  order; log out and log in as another user in the same tab. Run the focused frontend tests.
+  order; fail a subscription and retry it; log out and log in as another user in the same tab. Run the focused
+  frontend tests.
 
 ## Phase 4 — Authentication, sessions, and destination round-trip checks
 
