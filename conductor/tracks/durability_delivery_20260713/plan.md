@@ -16,6 +16,10 @@
 - **Tests:** `tests/nats_consumer_tests.rs`, `tests/archiver_tests.rs`, `tests/ws_logic_tests.rs` show the
   existing patterns (they use the real NATS/Postgres from docker-compose). Pure decision logic should be
   extracted into functions testable without infrastructure.
+- **Review finding F (documentation only):** `docker-compose.yml` persists `pgdata` and `attachment-data`,
+  but has no NATS volume. A NATS restart can therefore lose in-memory stream/consumer state while Postgres
+  retains messages, creating sequence-collision or message-loss risk. Phase 3 durability work must define
+  NATS persistence and recovery; this review follow-up does not change Docker configuration.
 
 ---
 
