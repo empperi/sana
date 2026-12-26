@@ -36,8 +36,9 @@ fn test_existing_stream_behind_database_is_rejected() {
         .unwrap_err()
         .to_string();
     assert!(message.contains("refusing to update"));
-    assert!(message.contains("database maximum"));
-    assert!(message.contains("unarchived messages may be lost"));
+    assert!(message.contains("Delete the stream and restart"));
+    assert!(message.contains("database maximum + 1"));
+    assert!(message.contains("loses messages not yet archived"));
 }
 
 #[tokio::test]
@@ -152,7 +153,9 @@ async fn test_existing_stream_behind_database_is_refused() {
 
     assert!(error.to_string().contains("behind database maximum"));
     assert!(error.to_string().contains("refusing to update"));
-    assert!(error.to_string().contains("unarchived messages"));
+    assert!(error.to_string().contains("Delete the stream and restart"));
+    assert!(error.to_string().contains("database maximum + 1"));
+    assert!(error.to_string().contains("loses messages not yet archived"));
     jetstream.delete_stream(&stream_name).await.unwrap();
 }
 

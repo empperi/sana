@@ -28,7 +28,8 @@ impl std::fmt::Display for SequenceError {
             } => write!(
                 f,
                 "stream last sequence {stream_last} is behind database maximum {database_max}; \
-                 refusing to update the stream because unarchived messages may be lost"
+                 refusing to update the stream. Delete the stream and restart; the app recreates it from \
+                 database maximum + 1. Deleting it loses messages not yet archived"
             ),
         }
     }
