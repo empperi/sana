@@ -39,6 +39,29 @@ fn test_parse_message_with_spaces() {
 }
 
 #[test]
+fn test_destination_format_and_parse_edge_cases() {
+    for channel in ["team:alpha", "My Channel", "café", "a:b:c"] {
+        let destination = format!("/topic/{channel}");
+        assert!(create_subscribe_frame(channel, None, None)
+            .contains(&format!("destination:{destination}\n")));
+        assert!(create_send_frame(channel, "message-id", "hello")
+            .contains(&format!("destination:{destination}\n")));
+        assert!(create_read_marker_frame(channel, "message-id")
+            .contains(&format!("destination:{destination}\n")));
+
+        let frame = format!("MESSAGE\ndestination:{destination}\n\nbody\0");
+        assert_eq!(
+            parse_frame(&frame),
+            Some(StompFrame::Message {
+                destination,
+                body: "body".to_string(),
+                seq: None,
+            })
+        );
+    }
+}
+
+#[test]
 fn test_parse_error_with_headers() {
     let frame = "ERROR\nmessage:Subscription failed\ndestination:/topic/general\nreceipt-id:sub-1\n\n\0";
     assert_eq!(parse_frame(frame), Some(StompFrame::Error {
