@@ -214,6 +214,24 @@ fn test_logout_rejects_stale_async_action_and_allows_next_user() {
     assert!(logged_in.pending_attachments.is_empty());
 }
 
+#[test]
+fn test_stale_join_completion_does_not_add_channel() {
+    let state = Rc::new(ChatState::new());
+    let old_generation = state.generation;
+    let logged_out = reducer(state, ChatAction::Logout);
+
+    let stale = reducer(
+        logged_out,
+        ChatAction::IfGeneration {
+            generation: old_generation,
+            action: Box::new(ChatAction::JoinChannel(test_channel("Old"))),
+        },
+    );
+
+    assert!(stale.channels.is_empty());
+    assert!(stale.channel_id_map.is_empty());
+}
+
 fn populated_chat_state() -> ChatState {
     let mut state = ChatState::new();
     state.channels = vec!["General".to_string(), "Rust".to_string()];

@@ -1,7 +1,7 @@
 use yew::prelude::*;
 use web_sys::HtmlInputElement;
 use crate::state::ChatStateContext;
-use crate::logic::ChatAction;
+use crate::logic::{dispatch_for_generation, handle_attachment_upload_result, ChatAction};
 use crate::services::attachment::upload_file;
 use wasm_bindgen_futures::spawn_local;
 
@@ -29,6 +29,8 @@ pub fn attachment_button(props: &AttachmentButtonProps) -> Html {
     let on_file_change = {
         let is_uploading = is_uploading.clone();
         let dispatch = ctx.dispatch.clone();
+        let generation = ctx.state.generation;
+        let generation_dispatch = dispatch_for_generation(dispatch.clone(), generation);
         let file_input_ref = file_input_ref.clone();
         
         Callback::from(move |e: Event| {
@@ -39,19 +41,13 @@ pub fn attachment_button(props: &AttachmentButtonProps) -> Html {
                     if let Some(file) = files.get(0) {
                         let is_uploading = is_uploading.clone();
                         let dispatch = dispatch.clone();
+                        let generation_dispatch = generation_dispatch.clone();
                         
                         is_uploading.set(true);
-                        dispatch.emit(ChatAction::SetAttachmentError(None)); // Clear previous errors
+                        generation_dispatch.emit(ChatAction::SetAttachmentError(None)); // Clear previous errors
                         
                         spawn_local(async move {
-                            match upload_file(file).await {
-                                Ok(meta) => {
-                                    dispatch.emit(ChatAction::AddPendingAttachment(meta));
-                                }
-                                Err(err_msg) => {
-                                    dispatch.emit(ChatAction::SetAttachmentError(Some(err_msg)));
-                                }
-                            }
+                            handle_attachment_upload_result(upload_file(file).await, dispatch, generation);
                             is_uploading.set(false);
                         });
                     }

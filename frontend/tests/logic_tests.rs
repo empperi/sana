@@ -532,6 +532,24 @@ fn test_handle_send_message_success_adds_pending_message_and_clears_attachments(
     assert!(matches!(actions.borrow()[1], ChatAction::ClearPendingAttachments));
 }
 
+#[test]
+fn test_attachment_upload_completion_uses_generation_guard() {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = recording_dispatch(actions.clone());
+
+    handle_attachment_upload_result(Ok(test_attachment()), dispatch, 7);
+
+    let actions = actions.borrow();
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        ChatAction::IfGeneration { generation, action } => {
+            assert_eq!(*generation, 7);
+            assert!(matches!(action.as_ref(), ChatAction::AddPendingAttachment(_)));
+        }
+        other => panic!("expected generation-guarded upload action, got {other:?}"),
+    }
+}
+
 struct FailingStompClient;
 
 impl StompClient for FailingStompClient {

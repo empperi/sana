@@ -8,6 +8,7 @@ use web_sys::RequestCredentials;
 use gloo_timers::future::TimeoutFuture;
 use futures::FutureExt;
 use crate::state::{ChatStateContext, ChatAction};
+use crate::logic::dispatch_for_generation;
 
 #[derive(Properties, PartialEq)]
 pub struct ProfileMenuProps {
@@ -20,7 +21,7 @@ pub fn profile_menu(props: &ProfileMenuProps) -> Html {
     let menu_ref = use_node_ref();
     let navigator = use_navigator().unwrap();
     let ctx = use_context::<ChatStateContext>().expect("ChatStateContext not found");
-    let dispatch = ctx.dispatch.clone();
+    let dispatch = dispatch_for_generation(ctx.dispatch.clone(), ctx.state.generation);
     let logout_error = use_state(|| None::<String>);
 
     {

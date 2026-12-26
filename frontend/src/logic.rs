@@ -482,6 +482,18 @@ pub fn handle_send_message<C: StompClient>(
     Ok(())
 }
 
+pub fn handle_attachment_upload_result(
+    result: Result<AttachmentMeta, String>,
+    dispatch: Callback<ChatAction>,
+    generation: u64,
+) {
+    let dispatch = dispatch_for_generation(dispatch, generation);
+    match result {
+        Ok(meta) => dispatch.emit(ChatAction::AddPendingAttachment(meta)),
+        Err(error) => dispatch.emit(ChatAction::SetAttachmentError(Some(error))),
+    }
+}
+
 pub fn dispatch_for_generation(
     dispatch: Callback<ChatAction>,
     generation: u64,
