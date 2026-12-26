@@ -47,7 +47,7 @@
   another message; simulate a lookup database failure and confirm the send aborts without persistence. Run the
   focused attachment tests.
 
-## Phase 2 — Archiver and subscribe reliability
+## Phase 2 — Archiver and subscribe reliability [checkpoint: 45df558]
 
 - [x] **TDD: archiver stream errors.** Extract a generic/injectable stream-processing helper in
   `src/logic/archiver.rs` so stream `Err` items can be unit-tested deterministically without NATS fault injection.
