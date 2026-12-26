@@ -485,18 +485,29 @@ impl WebSocketService {
         Ok(())
     }
 
+    fn restore_outgoing_frames(buffer: &mut Vec<String>, frames: Vec<String>) {
+        let mut restored = frames;
+        restored.append(buffer);
+        *buffer = restored;
+    }
+
     pub async fn flush_outgoing_buffer<W>(
         write: &mut W,
         outgoing_buffer: Rc<RefCell<Vec<String>>>
     ) -> Result<(), ()>
     where W: Sink<Message, Error = WebSocketError> + Unpin
     {
-        let msgs: Vec<String> = {
+        let mut msgs: Vec<String> = {
             let mut buffer = outgoing_buffer.borrow_mut();
             buffer.drain(..).collect()
         };
-        for msg in msgs {
-            if write.send(Message::Text(msg)).await.is_err() { return Err(()); }
+        for index in 0..msgs.len() {
+            if write.send(Message::Text(msgs[index].clone())).await.is_err() {
+                let remaining = msgs.split_off(index);
+                let mut buffer = outgoing_buffer.borrow_mut();
+                Self::restore_outgoing_frames(&mut buffer, remaining);
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -534,7 +545,8 @@ impl WebSocketService {
                         match Self::send_subscription(&mut write, &subscriptions.manager, text.clone()).await {
                             Ok(_) => {}
                             Err(()) => {
-                                outgoing_buffer.borrow_mut().push(text);
+                                let mut buffer = outgoing_buffer.borrow_mut();
+                                Self::restore_outgoing_frames(&mut buffer, vec![text]);
                                 break;
                             }
                         }
@@ -547,7 +559,8 @@ impl WebSocketService {
                         match Self::send_subscription_retry(&mut write, &subscriptions.manager, schedule).await {
                             Ok(_) => {}
                             Err(()) => {
-                                outgoing_buffer.borrow_mut().push(original_frame);
+                                let mut buffer = outgoing_buffer.borrow_mut();
+                                Self::restore_outgoing_frames(&mut buffer, vec![original_frame]);
                                 break;
                             }
                         }

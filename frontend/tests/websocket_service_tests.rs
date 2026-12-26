@@ -182,6 +182,26 @@ fn test_reconnection_backoff_increases_and_caps() {
     assert_eq!(reconnection_backoff_ms(5), 30_000);
 }
 
+#[tokio::test]
+async fn test_flush_outgoing_buffer_restores_failed_and_unsent_frames() {
+    let messages = Rc::new(RefCell::new(Vec::new()));
+    let buffer = Rc::new(RefCell::new(vec![
+        "msg1".to_string(),
+        "msg2".to_string(),
+        "msg3".to_string(),
+    ]));
+    let mut sink = MockSink {
+        messages: messages.clone(),
+        fail_on: Some(2),
+    };
+
+    let result = WebSocketService::flush_outgoing_buffer(&mut sink, buffer.clone()).await;
+
+    assert!(result.is_err());
+    assert_eq!(messages.borrow().as_slice(), ["msg1"]);
+    assert_eq!(buffer.borrow().as_slice(), ["msg2", "msg3"]);
+}
+
 struct TestDelay;
 
 impl ConnectionDelay for TestDelay {
