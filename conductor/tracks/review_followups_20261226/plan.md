@@ -11,7 +11,7 @@
 - Every implementation task below starts with tests in a separate test file, followed by the smallest
   implementation change.
 
-## Phase 1 — Attachment safety and idempotent linking
+## Phase 1 — Attachment safety and idempotent linking [checkpoint: 48e750c]
 
 - [x] **TDD: UTF-8-safe filename truncation.** Add tests first in
   `tests/attachment_filename_tests.rs` for ASCII names, the 255-byte boundary, a multi-byte character crossing
