@@ -169,11 +169,11 @@ Any retry for those paths requires separate approval.
 
 ## Phase 5 — Final verification
 
-- [x] Run the affected backend and frontend test files for every changed behavior, including the new edge cases and
+- [ ] Run the affected backend and frontend test files for every changed behavior, including the new edge cases and
   concurrent attachment cases.
-- [x] Run `cargo clippy -- -D warnings` in the backend crate and in `frontend/`; fix every warning introduced by
+- [ ] Run `cargo clippy -- -D warnings` in the backend crate and in `frontend/`; fix every warning introduced by
   these changes.
-- [x] Run the required E2E suite with
+- [ ] Run the required E2E suite with
   `docker compose -f docker-compose.e2e.yml --project-name sana-e2e up --wait --build`, then from `e2e/` run
   `npx playwright test --reporter=list`.
   Full result: 34 passed (17 Chromium and 17 Firefox), including the PDF fallback/manual-download test in both
