@@ -182,6 +182,14 @@ fn test_reconnection_backoff_increases_and_caps() {
     assert_eq!(reconnection_backoff_ms(5), 30_000);
 }
 
+#[test]
+fn test_reconnect_delay_has_stable_jitter_and_caps_at_thirty_seconds() {
+    assert_eq!(reconnection_delay_ms(0, true, 250), 1_250);
+    assert_eq!(reconnection_delay_ms(0, true, 999), 1_499);
+    assert_eq!(reconnection_delay_ms(5, false, 0), 30_000);
+    assert_eq!(reconnection_delay_ms(u32::MAX, false, 0), 30_000);
+}
+
 #[tokio::test]
 async fn test_flush_outgoing_buffer_restores_failed_and_unsent_frames() {
     let messages = Rc::new(RefCell::new(Vec::new()));

@@ -65,6 +65,26 @@ impl ConnectionDelay for BrowserConnectionDelay {
 pub fn reconnection_backoff_ms(attempt: u32) -> u32 {
     (2u32.pow(attempt.min(5)) * 1000).min(30_000)
 }
+const RECONNECT_JITTER_MS: u32 = 500;
+
+pub fn reconnection_delay_ms(attempt: u32, stable: bool, jitter_ms: u32) -> u32 {
+    let base = if stable {
+        reconnection_backoff_ms(0)
+    } else {
+        reconnection_backoff_ms(attempt)
+    };
+    let jitter = if stable {
+        jitter_ms % RECONNECT_JITTER_MS
+    } else {
+        0
+    };
+    base.saturating_add(jitter).min(30_000)
+}
+
+fn reconnect_jitter_ms() -> u32 {
+    (Uuid::new_v4().as_u128() % u128::from(RECONNECT_JITTER_MS)) as u32
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendError {
@@ -157,8 +177,7 @@ impl WebSocketService {
             let host = location.host().unwrap();
             let ws_url = format!("{}//{}/ws", protocol, host);
             
-            let mut attempts = 0;
-            const MAX_ATTEMPTS: u32 = 20;
+            let mut attempts: u32 = 0;
             
             loop {
                 // Check if we should stop before trying to connect
@@ -168,16 +187,6 @@ impl WebSocketService {
                     Err(futures::channel::mpsc::TryRecvError::Empty) => {}
                 }
 
-                if attempts >= MAX_ATTEMPTS {
-                    web_sys::console::error_1(&format!("WebSocket: Maximum reconnection attempts ({}) reached. Stopping.", MAX_ATTEMPTS).into());
-                    on_status_change.emit(ConnectionStatus::Disconnected);
-                    
-                    // Wait for manual stop or just hang until component unmounts
-                    while stop_rx.next().await.is_none() {
-                        TimeoutFuture::new(1000).await;
-                    }
-                    break;
-                }
 
                 retry_active_clone.set(false);
                 reset_subscription_manager(&subscription_manager_clone);
@@ -207,34 +216,36 @@ impl WebSocketService {
                 reset_subscription_manager(&subscription_manager_clone);
                 if connection_stopped { break; }
 
-                if connection_result == ConnectionOutcome::Stable {
+                let backoff_ms = if connection_result == ConnectionOutcome::Stable {
                     attempts = 0;
+                    on_status_change.emit(ConnectionStatus::Disconnected);
+                    reconnection_delay_ms(0, true, reconnect_jitter_ms())
                 } else {
                     on_status_change.emit(ConnectionStatus::Disconnected);
-                    attempts += 1;
-                    let backoff_ms = reconnection_backoff_ms(attempts);
-                    
-                    web_sys::console::debug_1(&format!("WebSocket: Reconnection attempt {} failed. Retrying in {}ms...", attempts, backoff_ms).into());
+                    attempts = attempts.saturating_add(1);
+                    reconnection_delay_ms(attempts, false, 0)
+                };
 
-                    // Wait backoff or stop
-                    let mut timer = TimeoutFuture::new(backoff_ms).fuse();
-                    let mut stopped = false;
-                    loop {
-                        futures::select! {
-                            _ = timer => break,
-                            _ = stop_rx.next() => {
-                                stopped = true;
-                                break;
-                            }
-                            out_msg = rx.next() => {
-                                if let Some(text) = out_msg {
-                                    outgoing_buffer_clone.borrow_mut().push(text);
-                                }
+                web_sys::console::debug_1(&format!("WebSocket: Reconnection attempt {} failed. Retrying in {}ms...", attempts, backoff_ms).into());
+
+                // Wait backoff or stop
+                let mut timer = TimeoutFuture::new(backoff_ms).fuse();
+                let mut stopped = false;
+                loop {
+                    futures::select! {
+                        _ = timer => break,
+                        _ = stop_rx.next() => {
+                            stopped = true;
+                            break;
+                        }
+                        out_msg = rx.next() => {
+                            if let Some(text) = out_msg {
+                                outgoing_buffer_clone.borrow_mut().push(text);
                             }
                         }
                     }
-                    if stopped { break; }
                 }
+                if stopped { break; }
             }
         });
 
