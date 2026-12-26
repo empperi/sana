@@ -159,18 +159,21 @@ async fn test_immediate_close_before_stability_interval_fails() {
 
 #[tokio::test]
 async fn test_connection_after_stability_interval_is_stable() {
-    let outcome = run_connection_loop(
-        MockRead::new(vec![connected_frame()], false),
-        MockSink {
-            messages: Rc::new(RefCell::new(Vec::new())),
-            fail_on: None,
-        },
-        Rc::new(RefCell::new(Vec::new())),
-        test_timing(0),
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        run_connection_loop(
+            MockRead::new(vec![connected_frame()], true),
+            MockSink {
+                messages: Rc::new(RefCell::new(Vec::new())),
+                fail_on: None,
+            },
+            Rc::new(RefCell::new(Vec::new())),
+            test_timing(10),
+        ),
     )
     .await;
 
-    assert_eq!(outcome, ConnectionOutcome::Stable);
+    assert_eq!(outcome, Ok(ConnectionOutcome::Stable));
 }
 
 #[test]
@@ -208,6 +211,28 @@ async fn test_flush_outgoing_buffer_restores_failed_and_unsent_frames() {
     assert!(result.is_err());
     assert_eq!(messages.borrow().as_slice(), ["msg1"]);
     assert_eq!(buffer.borrow().as_slice(), ["msg2", "msg3"]);
+}
+
+#[tokio::test]
+async fn test_failed_flush_appends_newer_frame_after_unsent_frames() {
+    let messages = Rc::new(RefCell::new(Vec::new()));
+    let buffer = Rc::new(RefCell::new(vec![
+        "msg1".to_string(),
+        "msg2".to_string(),
+        "msg3".to_string(),
+    ]));
+    let mut sink = NewerFrameSink {
+        messages: messages.clone(),
+        buffer: buffer.clone(),
+        fail_on: 2,
+        newer_frame: "msg4".to_string(),
+    };
+
+    let result = WebSocketService::flush_outgoing_buffer(&mut sink, buffer.clone()).await;
+
+    assert!(result.is_err());
+    assert_eq!(messages.borrow().as_slice(), ["msg1"]);
+    assert_eq!(buffer.borrow().as_slice(), ["msg2", "msg3", "msg4"]);
 }
 
 #[tokio::test]
@@ -282,6 +307,41 @@ async fn test_connected_and_subscribe_timeouts_are_independent() {
 
     assert_eq!(outcome, ConnectionOutcome::Failed);
     assert_eq!(delays.borrow().as_slice(), &[10_000, 45_000]);
+}
+
+struct NewerFrameSink {
+    messages: Rc<RefCell<Vec<String>>>,
+    buffer: Rc<RefCell<Vec<String>>>,
+    fail_on: usize,
+    newer_frame: String,
+}
+
+impl Sink<Message> for NewerFrameSink {
+    type Error = WebSocketError;
+
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        let message_count = self.messages.borrow().len() + 1;
+        if self.fail_on == message_count {
+            self.buffer.borrow_mut().push(self.newer_frame.clone());
+            return Err(WebSocketError::ConnectionError);
+        }
+        if let Message::Text(text) = item {
+            self.messages.borrow_mut().push(text);
+        }
+        Ok(())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 struct TestDelay;

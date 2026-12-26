@@ -167,7 +167,12 @@ impl ConnectionDelay for TestDelay {
             return Box::pin(futures::future::ready(()));
         }
         Box::pin(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(milliseconds.min(20))).await;
+            let sleep_ms = if milliseconds >= 10_000 {
+                100
+            } else {
+                milliseconds.min(20)
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
         })
     }
 
